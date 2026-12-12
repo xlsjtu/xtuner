@@ -5,3 +5,6 @@ from .swap_adamw import SwapAdamW
 
 
 __all__ = ["LocalDTensorAdamW", "Muon", "ConceptMuon", "SwapAdamW"]
+from .adamw import AdamW
+
+__all__ = ["ConceptMuon", "LocalDTensorAdamW", "Muon", "SwapAdamW", "AdamW"]
