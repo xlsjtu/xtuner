@@ -1,7 +1,24 @@
-from typing import Any, Callable
+import os
+from typing import Any, Callable, cast
 
 import torch
 from torch.autograd import grad
+
+
+def linear_with_grad_accumulation(
+    hidden_states: torch.Tensor, head_weight: torch.Tensor, grad_weight_buffer: torch.Tensor
+) -> torch.Tensor:
+    """Compute a linear projection whose backward accumulates weight gradients.
+
+    Args:
+        hidden_states (torch.Tensor): Input with features in the last dimension.
+        head_weight (torch.Tensor): Projection weight.
+        grad_weight_buffer (torch.Tensor): Detached buffer containing earlier chunk gradients.
+
+    Returns:
+        torch.Tensor: Linear projection of the input.
+    """
+    return cast(torch.Tensor, _AccumulatingLinear.apply(hidden_states, head_weight, grad_weight_buffer))
 
 
 class ChunkLoss(torch.autograd.Function):
@@ -14,16 +31,22 @@ class ChunkLoss(torch.autograd.Function):
         loss_forward: Callable,
         loss_kwargs_chunks: list[Any],
         chunk_size: int,
+        loss_forward_accumulate: Callable | None = None,
     ):
         if head_bias is not None:
             raise NotImplementedError("head_bias is not supported in ChunkLoss")
 
+        ctx.num_inputs = len(ctx.needs_input_grad)
+        accumulate_enabled = os.environ.get("XTUNER_CHUNK_GRAD_ACCUMULATION", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         device = hidden_states.device
-        # A CPU scalar copied to CUDA would synchronize the host before the chunk loop.
         accumulated_loss = torch.zeros((), device=device)
         grad_inputs = torch.empty_like(hidden_states)
-        weight_requires_grad = head_weight.requires_grad
-        grad_weight = torch.zeros_like(head_weight) if weight_requires_grad else None
+        grad_weight = None
 
         grad_inputs_chunks = torch.split(grad_inputs, chunk_size, dim=1)
         hidden_states_chunks = torch.split(hidden_states, chunk_size, dim=1)
@@ -41,37 +64,81 @@ class ChunkLoss(torch.autograd.Function):
 
             with torch.enable_grad():
                 hidden_states_chunk.requires_grad_()
-                chunk_loss, (_, extra_info) = loss_forward(
-                    hidden_states_chunk, head_weight, None, loss_kwargs_chunks[i]
+                can_accumulate = (
+                    accumulate_enabled
+                    and loss_forward_accumulate is not None
+                    and grad_weight is not None
+                    and hidden_states_chunk.is_cuda
+                    and hidden_states_chunk.dtype == head_weight.dtype == grad_weight.dtype
+                    and head_weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                    and not torch.is_autocast_enabled()
                 )
-                if weight_requires_grad:
+                if can_accumulate:
+                    assert loss_forward_accumulate is not None
+                    chunk_loss, (_, extra_info) = loss_forward_accumulate(
+                        hidden_states_chunk,
+                        head_weight,
+                        None,
+                        loss_kwargs_chunks[i],
+                        grad_weight_buffer=grad_weight,
+                    )
+                else:
+                    chunk_loss, (_, extra_info) = loss_forward(
+                        hidden_states_chunk, head_weight, None, loss_kwargs_chunks[i]
+                    )
+                if head_weight.requires_grad:
                     chunk_grad_input, chunk_grad_weight = grad(
                         chunk_loss, (hidden_states_chunk, head_weight), allow_unused=True
                     )
                 else:
                     chunk_grad_input = grad(chunk_loss, (hidden_states_chunk,), allow_unused=True)[0]
+                    chunk_grad_weight = None
 
             accumulated_loss.add_(chunk_loss)
             grad_inputs_chunk.copy_(chunk_grad_input)
-            if grad_weight is not None:
-                grad_weight.add_(chunk_grad_weight)
+            if chunk_grad_weight is not None:
+                if grad_weight is None:
+                    # Reuse the first chunk gradient instead of zeroing a full
+                    # LM-head-sized buffer and immediately adding into it.
+                    grad_weight = chunk_grad_weight
+                else:
+                    grad_weight.add_(chunk_grad_weight)
 
             chunked_extra_info.append(extra_info)
 
-        ctx.weight_requires_grad = weight_requires_grad
         if grad_weight is None:
-            ctx.save_for_backward(grad_inputs)
-        else:
-            ctx.save_for_backward(grad_inputs, grad_weight)
+            grad_weight = torch.zeros_like(head_weight)
+        ctx.save_for_backward(grad_inputs, grad_weight)
         return accumulated_loss, chunked_extra_info
 
     @staticmethod
     def backward(ctx, *grad_output):
-        grad_input = ctx.saved_tensors[0]
-        grad_weight = ctx.saved_tensors[1] if ctx.weight_requires_grad else None
+        grad_input, grad_weight = ctx.saved_tensors
         # A Python condition on the CUDA scalar would synchronize the host.
         grad_input = grad_input * grad_output[0]
-        if grad_weight is not None:
-            grad_weight = grad_weight * grad_output[0]
+        grad_weight = grad_weight * grad_output[0]
 
-        return grad_input, grad_weight, None, None, None, None
+        return (grad_input, grad_weight, None, None, None, None, None)[: ctx.num_inputs]
+
+
+class _AccumulatingLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any, hidden_states: torch.Tensor, head_weight: torch.Tensor, grad_weight_buffer: torch.Tensor
+    ) -> torch.Tensor:
+        ctx.save_for_backward(hidden_states, head_weight)
+        # This private buffer belongs to one ChunkLoss invocation. Its version changes
+        # on every chunk, so it must not be a saved tensor checked by autograd.
+        ctx.grad_weight_buffer = grad_weight_buffer
+        return torch.nn.functional.linear(hidden_states, head_weight)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, None, None]:
+        hidden_states, head_weight = ctx.saved_tensors
+        grad_input = grad_output.matmul(head_weight) if ctx.needs_input_grad[0] else None
+        ctx.grad_weight_buffer.addmm_(
+            grad_output.reshape(-1, head_weight.shape[0]).t(),
+            hidden_states.reshape(-1, head_weight.shape[1]),
+        )
+        # The owning ChunkLoss returns the accumulated gradient once, after all chunks.
+        return grad_input, None, None

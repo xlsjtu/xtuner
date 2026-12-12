@@ -6,15 +6,13 @@ from torch.optim.adam import adam as torch_adam
 
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module
 
-from .adamw import AdamW
-
 
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 logger = get_logger()
 
 
-class SwapAdamW(AdamW):
+class SwapAdamW(torch.optim.AdamW):
     """AdamW optimizer with optimizer-state swap between device and host.
 
     Optimizer states are kept canonically on pinned CPU memory. During optimizer step, state tensors are copied to
@@ -72,7 +70,8 @@ class SwapAdamW(AdamW):
         parameter device, which would drop pin_memory. copy_ converts floating-point dtypes instead. An empty state
         explicitly resets history (the engine's args-only load). Pre/post hooks are replayed from the base class'
         private hook dicts (torch>=2.6), because calling ``super()`` would re-enter the device cast this method
-        exists to avoid.
+        exists to avoid. Changing ``amsgrad`` is rejected before any state or parameter group is modified, since it
+        changes the required host-state layout.
 
         NOTE: the engine only reaches this method through ``TrainEngine.load_dcp``, which fixes
         ``StateDictOptions(cpu_offload=True)``: the incoming moments are CPU ``DTensor``s (CPU local tensors before
@@ -123,6 +122,14 @@ class SwapAdamW(AdamW):
             raise ValueError(
                 "loaded state dict contains a parameter group that doesn't match the size of optimizer's group"
             )
+        for index, (saved_group, group) in enumerate(zip(saved_groups, self.param_groups)):
+            restored_amsgrad = bool(saved_group.get("amsgrad", group["amsgrad"]))
+            if restored_amsgrad != bool(group["amsgrad"]):
+                raise ValueError(
+                    f"loaded state dict changes amsgrad for parameter group {index} from "
+                    f"{group['amsgrad']} to {restored_amsgrad}; "
+                    "construct SwapAdamW with the checkpoint's amsgrad setting instead"
+                )
 
         id_map = {
             old_id: param
