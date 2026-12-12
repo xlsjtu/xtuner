@@ -469,22 +469,22 @@ class TrainEngine:
                 del self.optimizer.found_inf  # type: ignore[attr-defined]
                 self._defer_grad_clip_to_optimizer = False
                 self._optimizer_grad_scale = None
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
             return grad_norm
 
         if torch.isnan(grad_norm) or torch.isinf(grad_norm):
             log_rank0.warning(f"Gradient norm {grad_norm} is invalid, skipping optimizer step.")
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
         elif (
             self.optim_cfg.skip_grad_norm_threshold is not None and grad_norm > self.optim_cfg.skip_grad_norm_threshold
         ):
             log_rank0.warning(
                 f"Gradient norm {grad_norm} exceeds the threshold {self.optim_cfg.skip_grad_norm_threshold}, skipping optimizer step."
             )
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
         else:
             self.optimizer.step()
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
         return grad_norm
 
     # TODO: Should be removed
