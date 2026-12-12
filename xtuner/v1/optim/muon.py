@@ -22,9 +22,9 @@
 # ================================================================
 
 
+import logging
 import math
 from collections import defaultdict
-from dataclasses import dataclass
 from functools import partial
 from itertools import chain, product
 from typing import Any, Callable, Generator, Iterator, Literal, Sequence, cast, overload
@@ -35,14 +35,12 @@ from torch import Tensor
 from torch.distributed import ProcessGroup
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
-from torch.distributed.tensor.placement_types import Placement, Shard
-from torch.optim.optimizer import Optimizer as TorchOptimizer
-from torch.optim.optimizer import ParamsT
+from torch.distributed.tensor.placement_types import Shard
+from torch.optim.optimizer import Optimizer, ParamsT
 
-from xtuner.v1.utils import get_torch_device_module
+from xtuner.v1.utils import get_torch_device_module, log_rank0
+from xtuner.v1.utils.device import get_device
 from xtuner.v1.utils.dtensor import group_tensors_by_device_mesh_and_placements
-
-from .optimizer import Optimizer
 
 
 DEVICE_MODULE = get_torch_device_module()
@@ -88,54 +86,13 @@ def _get_muon_lr_ratio(
     fan_out: int,
     fan_in: int,
     adjust_lr: Literal["rms_norm", "spectral_norm", "none"],
+    extra_scale_factor: float = 0.2,
 ) -> float:
     if adjust_lr == "none":
         return 1.0
     if adjust_lr == "spectral_norm":
         return math.sqrt(fan_out / fan_in)
-    return 0.2 * math.sqrt(max(fan_out, fan_in))
-
-
-def _muon_matrix_shape(
-    shape: tuple[int, ...],
-    *,
-    flatten: bool,
-    num_experts: int,
-) -> tuple[int, ...]:
-    """Return the Newton-Schulz layout: 2D or 3D.
-
-    This is the single source of truth for both orthogonalization and ``lr_ratio``.
-    ``rows`` / ``cols`` are always the last two entries of the returned shape.
-
-    Returns:
-        - 2D ``(rows, cols)``: one independent matrix, when ``num_experts == 1``
-          and either ``flatten`` is True or the parameter is already 2D.
-        - 3D ``(batch, rows, cols)``: a batch of independent matrices, when
-          ``num_experts > 1`` (concatenated experts as
-          ``[num_experts * rows, cols]``) or when ``flatten`` is False and the
-          parameter has leading batch dims (``ndim >= 3``).
-
-    Precedence: ``num_experts > 1``, then ``flatten`` or already-2D, otherwise
-    batch-over-last-two-dims.
-    """
-    if num_experts > 1:
-        # Concatenated 2D expert layout -> batch of expert matrices.
-        # Production GroupedLinear weights are always 2D [E * rows, cols]. Reject
-        # higher-D tensors so a bad group config cannot silently drop trailing dims.
-        assert len(shape) == 2, (
-            f"num_experts={num_experts} requires a concatenated 2D expert layout "
-            f"[num_experts * rows, cols], got shape={shape}"
-        )
-        assert shape[0] % num_experts == 0, f"expert dim {shape[0]} is not divisible by num_experts={num_experts}"
-        return num_experts, shape[0] // num_experts, shape[1]
-
-    if flatten or len(shape) == 2:
-        # One matrix: plain 2D, or flatten higher-D weights (e.g. conv) to 2D.
-        # For already-2D shapes, prod(shape[1:]) == shape[1].
-        return shape[0], math.prod(shape[1:])
-
-    # Preserve independent matrices in the leading batch dimensions.
-    return math.prod(shape[:-2]), shape[-2], shape[-1]
+    return extra_scale_factor * math.sqrt(max(fan_out, fan_in))
 
 
 def pad_batch(batch: list[Tensor], batch_size: int) -> list[Tensor]:
@@ -319,26 +276,6 @@ def adamw_update_foreach(  # type: ignore
     torch._foreach_sub_(X, M_div)
 
 
-# "ragged_all_to_all" is chosen per batch, not per mesh group; every other value can come
-# from either the mesh plan or a per-batch override.
-MuonCommStrategy = Literal["agrs", "subgroup_allgather", "all_to_all", "ragged_all_to_all", "local"]
-
-
-@dataclass(frozen=True)
-class _MuonMeshCommPlan:
-    """Communication plan shared by every shape-homogeneous batch drawn from
-    one (device_mesh, placements) group of Muon parameters."""
-
-    comm_strategy: MuonCommStrategy
-    comm_pg: ProcessGroup | None
-    world_size: int
-    sharded_tensor_dim: int | None
-    # Factor by which the DTensor's global size along `sharded_tensor_dim` must be
-    # divided to get the FSDP-visible size (non-1 only when EP shards that same dim).
-    non_fsdp_shard_factor: int
-    num_experts: int  # Local expert count after accounting for EP sharding.
-
-
 class Muon(Optimizer):
     """Distributed Muon optimizer for PyTorch FSDP2.
 
@@ -357,38 +294,51 @@ class Muon(Optimizer):
         epsilon (float): Small value to avoid division by zero.
         nesterov (bool): Whether to use Nesterov momentum.
         adjust_lr (str): How to adjust the learning rate for Muon updates ("spectral_norm", "rms_norm", or "none").
-            "spectral_norm": Adjust based on spectral norm, for learning rate transfer across model scale.
-            "rms_norm": Adjust based on RMS norm, for learning rate compatibility with Adam/AdamW.
+            "spectral_norm": sqrt(fan_out / fan_in). A square matrix keeps ratio 1.
+            "rms_norm": extra_scale_factor * sqrt(max(fan_out, fan_in)).
             "none": Do not adjust the learning rate.
+        extra_scale_factor (float): Multiplier for rms_norm only. Default 0.2 keeps the historical RMS ratio.
         flatten (bool): Whether to flatten 3D+ tensors to 2D for Muon updates.
             True: Tensors with 3+ dimensions are flattened to 2D. Use this for convolutional layers.
             False: Tensors are not flattened. 3D+ tensors are treated as batches of 2D matrices.
         use_triton (bool): Whether to use Triton kernel for Newton-Schulz. Ignored if custom function is provided.
         newton_schulz_func (Callable | None): Use a custom Newton-Schulz function for orthogonalization.
-            Signature is `func(input: Tensor, epsilon: float) -> Tensor`, where ``input`` is already
-            reshaped to 2D ``[rows, cols]`` or 3D ``[batch, rows, cols]`` by
-            :func:`muon_update_newton_schulz`.
+            Signature is `func(input: Tensor, epsilon: float, num_experts: int) -> Tensor`.
         enable_all2all (bool): Whether to allow the all-to-all communication strategy. Set to False to
             force the all-gather + reduce-scatter (AGRS) path for all sharded batches. Useful on cluster
             topologies where all-to-all is unreliable.
         remainder_strategy (str): Communication strategy for parameter batches smaller than world size.
-            ``"pad_all2all"`` (default) zero-pads the batch up to world size and uses a uniform all-to-all,
-            so every rank receives one matrix and the padded ranks orthogonalize zeros.
-            ``"ragged_all_to_all"`` sends only the real matrices, using all-to-all split sizes: the ranks
-            without a matrix stay idle instead of orthogonalizing zeros, and uneven shards need no padding.
-            ``"agrs"`` uses all-gather + reduce-scatter, which gathers every matrix of the batch onto every
-            rank, so both its time and its peak memory grow linearly with the batch size (measured at world
-            size 8 on 96MB matrices: 14.9ms/624MB at 1 param rising to 20.1ms/2016MB at 7, against a flat
-            ~15.2ms for the all-to-all strategies).
-            Ignored when ``enable_all2all`` is False, where AGRS is the only available path.
+            ``"pad_all2all"`` (default) zero-pads the batch to world size and uses all-to-all; its time
+            and peak memory stay flat in the remainder size. ``"agrs"`` uses all-gather + reduce-scatter
+            without batch padding: it all-gathers every matrix of the batch onto every rank while each
+            rank orthogonalizes only R/W of them, so both its time and its peak memory grow linearly
+            with the batch size (measured upstream at world size 8: 2.0GB vs 0.66GB at R=7).
         muon_split_sizes (dict[Tensor, tuple[int, ...]] | None): Logical row blocks that Muon should
             orthogonalize and scale independently. Used by GLM MuonSplit attention projections.
+        muon_qkv_split_shapes (dict[Tensor, tuple[int, int, int]] | None): Per query-group
+            ``(q_rows, k_rows, v_rows)`` for head-interleaved fused QKV. Every group's Q is
+            gathered into one matrix (and likewise K and V) before Newton-Schulz.
         swap_optimizer (bool): Keep Muon momentum and AdamW momentum and variance in pinned host memory.
             Copy states to the device for each step and write updated states back before the step returns.
+        optim_state_dtype (torch.dtype | None): Dtype for momentum/variance buffers. ``None``
+            follows each parameter's dtype; pass ``torch.float32`` to keep optimizer state in
+            full precision while parameters stay low-precision.
+        momentum_type (str): "classical" keeps accumulated momentum and communicates BF16 directions before NS;
+            "ema" uses exponential moving averages with FP32 state and directions. Post-NS communication follows
+            the selected kernel/layout output dtype.
+        ns_coeff_type (str): "bf16_quintic_5" keeps the existing five-step polynomial; "fp16_polar_express_5" selects
+            the five-step FP16 Polar Express coefficients, independently of momentum and scaling.
+        fp32_update_scaling (bool): Apply shape, extra scale and learning rate sequentially in FP32. False preserves
+            the existing multiplication grouping in the orthogonalizer output dtype.
+        ns_epsilon (float | None): NS normalization floor. None inherits epsilon for bf16_quintic_5 and uses 1e-7
+            for fp16_polar_express_5. AdamW always uses epsilon.
+        legacy_momentum_policy (str): "convert" explicitly permits loading classical momentum into EMA.
 
     Muon optimizer algorithm by Keller Jordan: https://kellerjordan.github.io/posts/muon/
     FSDP2 Muon uses all-to-all communications: https://www.essential.ai/blog/infra
     """
+
+    _update_observer: Callable | None = None
 
     def __init__(
         self,
@@ -400,14 +350,63 @@ class Muon(Optimizer):
         epsilon: float = 1e-8,
         nesterov: bool = False,
         adjust_lr: Literal["rms_norm", "spectral_norm", "none"] = "rms_norm",
+        extra_scale_factor: float = 0.2,
         flatten: bool = False,
         use_triton: bool = False,
         newton_schulz_func: Callable | None = None,
         enable_all2all: bool = True,
-        remainder_strategy: Literal["agrs", "pad_all2all", "ragged_all_to_all"] = "pad_all2all",
+        remainder_strategy: Literal["agrs", "pad_all2all"] = "pad_all2all",
         muon_split_sizes: dict[Tensor, tuple[int, ...]] | None = None,
+        muon_qkv_split_shapes: dict[Tensor, tuple[int, int, int]] | None = None,
+        pre_orthogonalize_fn: Callable | None = None,
+        optim_state_dtype: torch.dtype | None = None,
+        momentum_type: Literal["classical", "ema"] = "classical",
+        ns_coeff_type: Literal["bf16_quintic_5", "fp16_polar_express_5"] = "bf16_quintic_5",
+        fp32_update_scaling: bool = False,
+        ns_epsilon: float | None = None,
+        legacy_momentum_policy: Literal["error", "convert"] = "error",
+        ns_cuda_graph: bool = False,
         swap_optimizer: bool = False,
     ):
+        if momentum_type not in ("classical", "ema"):
+            raise ValueError(f"Unknown Muon momentum type: {momentum_type!r}")
+        if ns_coeff_type not in ("bf16_quintic_5", "fp16_polar_express_5"):
+            raise ValueError(f"Unknown Muon NS coefficient type: {ns_coeff_type!r}")
+        if not isinstance(fp32_update_scaling, bool):
+            raise ValueError("fp32_update_scaling must be a boolean")
+        if ns_epsilon is not None and (not math.isfinite(ns_epsilon) or ns_epsilon <= 0):
+            raise ValueError("ns_epsilon must be finite and positive")
+        if legacy_momentum_policy not in ("error", "convert"):
+            raise ValueError(f"Unknown legacy momentum policy: {legacy_momentum_policy!r}")
+        self._muon_options = (momentum_type, ns_coeff_type, fp32_update_scaling)
+        # AGRS idle ranks need the output dtype before any matrix is orthogonalized.
+        # Custom hooks retain their existing input-dtype communication contract.
+        self._newton_schulz_output_dtype = (
+            None
+            if pre_orthogonalize_fn is not None or newton_schulz_func is not None
+            else torch.float32
+            if ns_coeff_type == "fp16_polar_express_5"
+            else torch.bfloat16
+        )
+        # Existing custom hooks, including ConceptMuon, own their numerical recipe.
+        if (pre_orthogonalize_fn is not None or newton_schulz_func is not None) and self._muon_options != (
+            "classical",
+            "bf16_quintic_5",
+            False,
+        ):
+            raise ValueError("Named Muon options cannot be combined with custom numerical hooks")
+        if momentum_type == "ema":
+            if not 0 <= mu < 1:
+                raise ValueError("EMA momentum requires 0 <= mu < 1")
+            if optim_state_dtype not in (None, torch.float32):
+                raise ValueError("EMA momentum requires FP32 optimizer state")
+            optim_state_dtype = torch.float32
+            pre_orthogonalize_fn = ema_momentum
+        if ns_coeff_type == "fp16_polar_express_5":
+            if use_triton:
+                raise ValueError("fp16_polar_express_5 does not support the BF16 Triton kernel")
+            newton_schulz_func = fp16_polar_express_5
+        self._legacy_momentum_policy = legacy_momentum_policy
         # Check hyperparameters
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -417,12 +416,11 @@ class Muon(Optimizer):
             raise ValueError(f"Invalid betas: {betas}")
         if adjust_lr not in ("spectral_norm", "rms_norm", "none"):
             raise ValueError(f"Invalid adjust_lr value: {adjust_lr}. Must be 'spectral_norm', 'rms_norm', or 'none'.")
-        if remainder_strategy not in ("agrs", "pad_all2all", "ragged_all_to_all"):
-            raise ValueError(
-                f"Invalid remainder_strategy: {remainder_strategy!r}; "
-                f"expected 'agrs', 'pad_all2all' or 'ragged_all_to_all'."
-            )
-        if not enable_all2all:
+        if remainder_strategy not in ("agrs", "pad_all2all"):
+            raise ValueError(f"Invalid remainder_strategy: {remainder_strategy!r}; expected 'agrs' or 'pad_all2all'.")
+        if not enable_all2all and remainder_strategy == "pad_all2all":
+            # Without all-to-all AGRS is the only remainder path, so coerce the
+            # strategy instead of rejecting the default combination.
             remainder_strategy = "agrs"
 
         # Default arguments for each param group
@@ -438,26 +436,52 @@ class Muon(Optimizer):
             nesterov=nesterov,
             flatten=flatten,
             adjust_lr=adjust_lr,
+            extra_scale_factor=extra_scale_factor,
             num_experts=1,  # Default: no MoE expert handling
         )
+        # Omit default metadata so existing Muon/ConceptMuon checkpoints keep their layout.
+        if self._muon_options != ("classical", "bf16_quintic_5", False):
+            defaults.update(
+                momentum_type=momentum_type, ns_coeff_type=ns_coeff_type, fp32_update_scaling=fp32_update_scaling
+            )
+        if ns_epsilon is not None or ns_coeff_type == "fp16_polar_express_5":
+            defaults["ns_epsilon"] = 1e-7 if ns_epsilon is None else ns_epsilon
         super().__init__(params, defaults)
-        # Keep fresh state empty so DCP can initialize it through its zero-gradient step.
+        for group in self.param_groups:
+            if self._checkpoint_options(group) != self._muon_options:
+                raise ValueError("All Muon parameter groups must use the selected numerical options")
+            if momentum_type == "ema" and not 0 <= float(group["mu"]) < 1:
+                raise ValueError("EMA momentum requires each group beta in [0, 1)")
+            if "ns_epsilon" in group and (not math.isfinite(float(group["ns_epsilon"])) or group["ns_epsilon"] <= 0):
+                raise ValueError("Each group ns_epsilon must be finite and positive")
         self._enable_all2all = enable_all2all
+        self._pre_orthogonalize_fn = pre_orthogonalize_fn
         self._remainder_strategy = remainder_strategy
         self._muon_split_sizes = muon_split_sizes or {}
+        self._muon_qkv_split_shapes = muon_qkv_split_shapes or {}
+        self._optim_state_dtype = optim_state_dtype
         self._swap_optimizer = swap_optimizer
         self.register_state_dict_post_hook(self._remove_clip_grad_policy)
         self.register_load_state_dict_pre_hook(self._restore_clip_grad_policy)
-        if swap_optimizer:
-            self.register_load_state_dict_post_hook(self._swap_loaded_states_to_host)
 
-        # Validate MuonSplit before any optimizer update or collective.
+        # Keep fresh state empty so DCP can initialize it through its zero-gradient step.
+        # Cache ratios separately until the first update; retain the existing checkpoint schema.
+        self._initial_lr_ratios: dict[Tensor, float] = {}
+        # Pre-compute lr adjustment ratios for each Muon parameter based on global shape.
+        # This must happen at init time because DTensor.shape here is guaranteed to be
+        # the global (unsharded) shape, whereas inside the async task the shape may
+        # reflect a local shard after distributed communication.
         for group in self.param_groups:
             if group["algorithm"] != "muon":
                 continue
+            adj = group["adjust_lr"]
+            scale = group.get("extra_scale_factor", 0.2)
             ne = group.get("num_experts", 1)
             for p in group["params"]:
                 split_sizes = self._muon_split_sizes.get(p)
+                qkv_split_shapes = self._muon_qkv_split_shapes.get(p)
+                if split_sizes is not None and qkv_split_shapes is not None:
+                    raise ValueError("A parameter cannot use both MuonSplit and QKV split.")
                 if split_sizes is not None:
                     if p.ndim != 2 or ne != 1:
                         raise ValueError("MuonSplit only supports regular 2D Muon parameters.")
@@ -465,8 +489,44 @@ class Muon(Optimizer):
                         raise ValueError(f"Invalid MuonSplit sizes: {split_sizes}")
                     if sum(split_sizes) > p.shape[-2]:
                         raise ValueError(f"MuonSplit sizes {split_sizes} exceed parameter shape {tuple(p.shape)}")
+                    # Each logical block applies its own ratio inside the orthogonalization callback.
+                    self._initial_lr_ratios[p] = 1.0
+                elif qkv_split_shapes is not None:
+                    if p.ndim != 2 or ne != 1:
+                        raise ValueError("QKV Muon split only supports regular 2D Muon parameters.")
+                    if len(qkv_split_shapes) != 3 or any(size <= 0 for size in qkv_split_shapes):
+                        raise ValueError(f"Invalid QKV split shapes: {qkv_split_shapes}")
+                    group_rows = sum(qkv_split_shapes)
+                    if p.shape[-2] % group_rows != 0:
+                        raise ValueError(
+                            f"QKV split {qkv_split_shapes} does not tile parameter shape {tuple(p.shape)}"
+                        )
+                    # Gathered Q, K, and V apply their own ratio inside the orthogonalization callback.
+                    self._initial_lr_ratios[p] = 1.0
+                else:
+                    if group["flatten"] and p.ndim >= 3:
+                        # Flattened to (shape[0], numel // shape[0]) before Newton-Schulz;
+                        # the ratio must use the flattened matrix, not the trailing dims.
+                        self._initial_lr_ratios[p] = _get_muon_lr_ratio(
+                            p.shape[0], p.numel() // p.shape[0], adj, scale
+                        )
+                    else:
+                        self._initial_lr_ratios[p] = _get_muon_lr_ratio(p.shape[-2] // ne, p.shape[-1], adj, scale)
+                    if p.ndim != 2 and ne == 1:
+                        # A non-matrix parameter (e.g. depthwise conv1d with shape
+                        # (C, 1, K)) lands in a Muon group and gets orthogonalized as a
+                        # flattened matrix. That is semantically valid, but such params
+                        # are often better served by element-wise AdamW; warn so the
+                        # routing can be revisited (param_options / get_muon_metadata).
+                        log_rank0.warning(
+                            f"Muon received a {p.ndim}D parameter of shape {tuple(p.shape)}; "
+                            "it will be flattened to 2D for orthogonalization. If this parameter "
+                            "should not be Muon-optimized, route it to AdamW explicitly."
+                        )
 
         # Newton-Schulz configuration
+        if ns_cuda_graph and (use_triton or newton_schulz_func is not None):
+            raise ValueError("ns_cuda_graph requires the native BF16 Newton-Schulz implementation")
         if newton_schulz_func is not None:
             if not callable(newton_schulz_func):
                 raise TypeError(f"newton_schulz_func must be a callable function, got {type(newton_schulz_func)}")
@@ -475,6 +535,8 @@ class Muon(Optimizer):
             from .newton_schulz_triton import newton_schulz_triton
 
             self._newton_schulz_func = newton_schulz_triton
+        elif ns_cuda_graph:
+            self._newton_schulz_func = _CUDAGraphNewtonSchulz()
         else:
             self._newton_schulz_func = zeropower_via_newtonschulz5
 
@@ -488,13 +550,13 @@ class Muon(Optimizer):
         super().add_param_group(param_group)
 
     @staticmethod
-    def _remove_clip_grad_policy(_optimizer: TorchOptimizer, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _remove_clip_grad_policy(_optimizer: Optimizer, state_dict: dict[str, Any]) -> dict[str, Any]:
         for group in state_dict["param_groups"]:
             group.pop("clip_grad", None)
         return state_dict
 
     @staticmethod
-    def _restore_clip_grad_policy(optimizer: TorchOptimizer, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def _restore_clip_grad_policy(optimizer: Optimizer, state_dict: dict[str, Any]) -> dict[str, Any]:
         if len(state_dict["param_groups"]) != len(optimizer.param_groups):
             return state_dict
 
@@ -504,12 +566,187 @@ class Muon(Optimizer):
             loaded_group["clip_grad"] = current_group.get("clip_grad", True)
         return state_dict
 
-    def put_state_to_device(self, device: torch.device | str) -> bool:
-        """Move existing state unless it is kept in pinned host memory for
-        swapping."""
+    def _muon_layout_key(self, param: Tensor) -> tuple[tuple[int, ...] | None, tuple[int, int, int] | None]:
+        return (self._muon_split_sizes.get(param), self._muon_qkv_split_shapes.get(param))
+
+    def _uses_internal_lr_ratio(self, param: Tensor) -> bool:
+        return param in self._muon_split_sizes or param in self._muon_qkv_split_shapes
+
+    @staticmethod
+    def _checkpoint_options(group: dict[str, Any]) -> tuple[str, str, bool]:
+        # Read the old bundled recipe only at the checkpoint boundary.
+        version = group.get("numerical_version")
+        fmt = group.get("momentum_format")
+        if version not in (None, "legacy", "qwen3_v2") or fmt not in (None, "ema_v1"):
+            raise ValueError("Unknown saved Muon numerical metadata")
+        if (version == "legacy" and fmt is not None) or (version == "qwen3_v2" and fmt != "ema_v1"):
+            raise ValueError("Inconsistent saved Muon numerical metadata")
+        old_options = (
+            ("ema", "fp16_polar_express_5", True) if fmt == "ema_v1" else ("classical", "bf16_quintic_5", False)
+        )
+        keys = ("momentum_type", "ns_coeff_type", "fp32_update_scaling")
+        if not any(key in group for key in keys):
+            return old_options
+        if not all(key in group for key in keys):
+            raise ValueError("Incomplete saved Muon numerical options")
+        options = (group["momentum_type"], group["ns_coeff_type"], group["fp32_update_scaling"])
+        if (
+            options[0] not in ("classical", "ema")
+            or options[1] not in ("bf16_quintic_5", "fp16_polar_express_5")
+            or not isinstance(options[2], bool)
+        ):
+            raise ValueError("Unknown saved Muon numerical options")
+        if (version is not None and options != old_options) or (fmt == "ema_v1" and options[0] != "ema"):
+            raise ValueError("Inconsistent saved Muon numerical metadata")
+        return options
+
+    def prepare_checkpoint_load(self, state_dict: dict[str, Any], *, load_args: bool = True) -> dict[str, Any]:
+        """Validate saved options and explicitly convert classical momentum to
+        EMA.
+
+        Conversion uses the saved beta, preserves the source tensors, and is idempotent for both integer-keyed
+        Optimizer state and FQN-keyed DCP state. With ``load_args=False``, coefficient/scaling choices come from the
+        current configuration; changing the momentum representation still requires explicit conversion.
+        """
+        if len(state_dict["param_groups"]) != len(self.param_groups):
+            raise ValueError("Muon checkpoint parameter-group count differs from the current optimizer")
+        result = {**state_dict, "state": dict(state_dict["state"]), "param_groups": []}
+        for source, current in zip(state_dict["param_groups"], self.param_groups):
+            group = dict(source)
+            if len(source["params"]) != len(current["params"]):
+                raise ValueError("Muon checkpoint parameter-group membership differs from the current optimizer")
+            if source.get("algorithm", "muon") != current["algorithm"]:
+                raise ValueError("Muon checkpoint parameter-group algorithm differs from the current optimizer")
+            saved_options = self._checkpoint_options(source)
+            converting = saved_options[0] != self._muon_options[0]
+            if converting:
+                if not (
+                    saved_options[0] == "classical"
+                    and self._muon_options[0] == "ema"
+                    and self._legacy_momentum_policy == "convert"
+                ):
+                    raise ValueError(
+                        "Muon momentum type mismatch; classical-to-EMA migration requires "
+                        "momentum_type='ema' and legacy_momentum_policy='convert'"
+                    )
+                if current["algorithm"] == "muon":
+                    saved_beta = float(source.get("mu", float("nan")))
+                    if not 0 <= saved_beta < 1:
+                        raise ValueError(f"Invalid saved Muon beta for migration: {saved_beta}")
+                    for key in source["params"]:
+                        state = result["state"].get(key, {})
+                        if "momentum" in state:
+                            result["state"][key] = {**state, "momentum": state["momentum"].float() * (1 - saved_beta)}
+                    logging.getLogger(__name__).warning(
+                        "Converted classical Muon momentum to EMA with saved beta=%s", saved_beta
+                    )
+            elif load_args and saved_options[1:] != self._muon_options[1:]:
+                raise ValueError(
+                    "Muon coefficient/scaling options mismatch; use load_args=False to select new options"
+                )
+            for key in (
+                "numerical_version",
+                "momentum_format",
+                "momentum_type",
+                "ns_coeff_type",
+                "fp32_update_scaling",
+            ):
+                group.pop(key, None)
+            if self._muon_options != ("classical", "bf16_quintic_5", False):
+                group.update(zip(("momentum_type", "ns_coeff_type", "fp32_update_scaling"), self._muon_options))
+            if not load_args or converting:
+                if "ns_epsilon" in current:
+                    group["ns_epsilon"] = current["ns_epsilon"]
+                else:
+                    group.pop("ns_epsilon", None)
+            if not load_args:
+                for key in ("mu", "nesterov"):
+                    group[key] = current[key]
+            if self._muon_options[0] == "ema" and not 0 <= float(group["mu"]) < 1:
+                raise ValueError("EMA momentum checkpoint beta must be in [0, 1)")
+            if "ns_epsilon" in group and (not math.isfinite(float(group["ns_epsilon"])) or group["ns_epsilon"] <= 0):
+                raise ValueError("Muon checkpoint ns_epsilon must be finite and positive")
+            result["param_groups"].append(group)
+        return result
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        state_dict = self.prepare_checkpoint_load(state_dict)
+        preserved: dict[tuple[Any, str], Tensor] = {}
+        if self._optim_state_dtype is not None:
+            # load_state_dict casts state tensors to the parameter dtype, which
+            # would destroy full-precision buffers for low-precision params.
+            # Stash the originals and put them back afterwards. Stash regardless
+            # of the checkpoint dtype: matching buffers are protected from the
+            # cast, lower-precision ones (e.g. BF16 momentum under an FP32
+            # config) are promoted to `optim_state_dtype` below.
+            for state_key, state in state_dict["state"].items():
+                for name in ("momentum", "variance", "gate_momentum", "gate_variance"):
+                    value = state.get(name)
+                    if isinstance(value, Tensor):
+                        preserved[(state_key, name)] = value
+        super().load_state_dict(state_dict)
+        if not preserved:
+            if self._swap_optimizer:
+                self._swap_loaded_states_to_host()
+            return
+        params_by_key = {
+            key: param
+            for saved_group, group in zip(state_dict["param_groups"], self.param_groups)
+            for key, param in zip(saved_group["params"], group["params"])
+        }
+        for (state_key, name), value in preserved.items():
+            # torch.optim uses integer IDs; DCP passes FQNs in the same group order.
+            param = state_key if isinstance(state_key, Tensor) else params_by_key[state_key]
+            # The preserved tensors come straight from the checkpoint dict and may
+            # still live on CPU (DCP cpu_offload); rebuild them on the parameter's
+            # device with the parameter's own sharding layout. Judge the expected
+            # layout from the parameter, not from the post-load state: torch's
+            # casting can demote a state to a plain tensor when the checkpoint
+            # value is unsharded, which would silently corrupt the state.
+            if isinstance(param, DTensor):
+                if not isinstance(value, DTensor):
+                    raise ValueError(
+                        f"Optimizer state {name!r} belongs to a sharded parameter but the checkpoint holds an "
+                        f"unsharded tensor of shape {tuple(value.shape)}; cross-topology checkpoint migration "
+                        "is unsupported. Restore with the same world layout (e.g. via DCP)."
+                    )
+                local = value.to_local()
+                param_local = param.to_local()
+                if local.shape != param_local.shape:
+                    raise ValueError(
+                        f"Optimizer state {name!r} checkpoint shard {tuple(local.shape)} does not match the "
+                        f"parameter's local shard {tuple(param_local.shape)}; cross-topology checkpoint "
+                        "migration is unsupported. Restore with the same world layout."
+                    )
+                local = local.to(device=param_local.device, dtype=self._optim_state_dtype)
+                # from_local infers the global shape as local*world (even
+                # sharding); pass the parameter's global shape/stride so uneven
+                # shards keep the true global shape.
+                self.state[param][name] = DTensor.from_local(
+                    local,
+                    param.device_mesh,
+                    param.placements,
+                    run_check=False,
+                    shape=param.shape,
+                    stride=param.stride(),
+                )
+            else:
+                if isinstance(value, DTensor):
+                    raise ValueError(
+                        f"Optimizer state {name!r} belongs to an unsharded parameter but the checkpoint holds a "
+                        "sharded DTensor; cross-topology checkpoint migration is unsupported. Restore with "
+                        "the same world layout."
+                    )
+                if value.shape != param.shape:
+                    raise ValueError(
+                        f"Optimizer state {name!r} checkpoint shape {tuple(value.shape)} does not match the "
+                        f"parameter shape {tuple(param.shape)}."
+                    )
+                self.state[param][name] = value.to(device=param.device, dtype=self._optim_state_dtype)
+
+        # Run after the local FP32 restoration, which otherwise moves states back to the device.
         if self._swap_optimizer:
-            return False
-        return super().put_state_to_device(device)
+            self._swap_loaded_states_to_host()
 
     @overload
     def step(self, closure: None = None) -> None: ...
@@ -555,31 +792,41 @@ class Muon(Optimizer):
 
         return loss
 
+    def initialize_state_for_checkpoint(self) -> None:
+        """Materialize DCP destinations without advancing the optimizer.
+
+        Precomputed LR ratios make state nonempty before the first update, so DCP otherwise skips its lazy
+        initialization and omits momentum/variance. Reuse the normal initializer to preserve state dtype and DTensor
+        layout.
+        """
+        for group in self.param_groups:
+            for param in group["params"]:
+                if param.requires_grad:
+                    self._get_or_initialize_state(param, group["algorithm"])
+
     def _get_or_initialize_state(self, param: Tensor, algo: str) -> dict:
         """Get optimizer state for the given parameter tensor, or lazy-
         initialize it if it doesn't exist."""
         state = self.state[param]
+        if algo == "muon":
+            state.setdefault("lr_ratio", self._initial_lr_ratios[param])
         if "momentum" not in state:
-            state["momentum"] = torch.zeros_like(param)
+            dtype = self._optim_state_dtype or param.dtype
+            state["momentum"] = torch.zeros_like(param, dtype=dtype)
             if algo == "adamw":
-                state["variance"] = torch.zeros_like(param)
+                state["variance"] = torch.zeros_like(param, dtype=dtype)
             if self._swap_optimizer:
                 state["momentum"] = _to_pinned_host(state["momentum"])
                 if algo == "adamw":
                     state["variance"] = _to_pinned_host(state["variance"])
         return state
 
-    @staticmethod
-    def _swap_loaded_states_to_host(optimizer: TorchOptimizer) -> None:
-        # load_state_dict casts state tensors to the parameter device; restore host residency.
-        for group in optimizer.param_groups:
-            keys = ("momentum", "variance") if group["algorithm"] == "adamw" else ("momentum",)
-            for param in group["params"]:
-                state = optimizer.state[param]
-                for key in keys:
-                    value = state.get(key)
-                    if isinstance(value, Tensor):
-                        state[key] = _to_pinned_host(value)
+    def _swap_loaded_states_to_host(self) -> None:
+        for state in self.state.values():
+            for key in ("momentum", "variance", "gate_momentum", "gate_variance"):
+                value = state.get(key)
+                if isinstance(value, Tensor):
+                    state[key] = _to_pinned_host(value)
 
     @staticmethod
     def _find_fsdp_mesh_dim(device_mesh: DeviceMesh) -> int | None:
@@ -707,11 +954,7 @@ class Muon(Optimizer):
         algo_name: str = "muon",
     ) -> Generator["AsyncTask", None, None]:
         """Helper function to create batches of Muon matrices and generate
-        AsyncTask objects so we can process multiple batches concurrently.
-
-        This is the top-level, linear business flow: per param group, split parameters into (device_mesh, placements)
-        groups, resolve each group's communication plan once, then build one task per shape-homogeneous batch.
-        """
+        AsyncTask objects so we can process multiple batches concurrently."""
         for group in param_groups:
             assert group["algorithm"] == algo_name
             assert all(p.ndim >= 2 for p in group["params"]), "Muon optimizer only supports matrix parameters."
@@ -720,256 +963,262 @@ class Muon(Optimizer):
             if not group_params:
                 continue
 
+            lr = torch.tensor(group["lr"])
+            fp32_update_scaling = self._muon_options[2]
+            mu = float(group["mu"]) if self._muon_options[0] == "ema" else torch.tensor(group["mu"])
+            weight_decay = torch.tensor(group["weight_decay"])
+            # Newton-Schulz normalises with clamp_min(epsilon), which rejects a CPU
+            # scalar tensor; keep it a float the way the AdamW batch path does.
+            epsilon = float(group.get("ns_epsilon", group["epsilon"]))
+
+            nesterov = group["nesterov"]
+            flatten = group["flatten"]
+
             num_experts = group.get("num_experts", 1)
+
+            # Process DTensor parameters grouped by (device_mesh, placements)
             mesh_groups = group_tensors_by_device_mesh_and_placements(group_params)
 
             for (device_mesh, placements), mesh_params in mesh_groups.items():
-                plan = self._resolve_mesh_comm_plan(device_mesh, placements, num_experts)
+                # Extract communication primitives from the group's device_mesh
+                # Find the sharded placement and get its mesh and tensor dimensions
+                # Skip any Shard() placements on size-1 mesh dimension = Replicate()
+                shard_placements = [
+                    (i, p) for i, p in enumerate(placements) if p.is_shard() and device_mesh.size(i) > 1
+                ]
 
+                sharded_mesh_dim = None
+                sharded_tensor_dim = None
+                ns_num_experts = num_experts
+
+                if len(shard_placements) == 1:
+                    # Standard case: single shard dim (FSDP only, or FSDP+EP with Replicate on EP)
+                    sharded_mesh_dim = shard_placements[0][0]
+                    sharded_tensor_dim = cast(Shard, shard_placements[0][1]).dim
+
+                elif len(shard_placements) > 1:
+                    if len(shard_placements) > 2:
+                        raise NotImplementedError(
+                            f"Muon optimizer supports at most 2 active shard dimensions (EP + FSDP), "
+                            f"got {len(shard_placements)}. Tensor parallelism is not yet supported."
+                        )
+                    # Multi-shard case: FSDP + EP for MoE params
+                    # Identify FSDP mesh dim by name and use it for all-to-all
+                    fsdp_mesh_dim = self._find_fsdp_mesh_dim(device_mesh)
+
+                    if fsdp_mesh_dim is None:
+                        raise RuntimeError(
+                            "Could not identify FSDP mesh dimension for multi-shard DTensor. "
+                            "Ensure the DTensor device mesh has a dimension named 'fsdp'."
+                        )
+
+                    fsdp_placement = placements[fsdp_mesh_dim]
+                    sharded_mesh_dim = fsdp_mesh_dim
+                    sharded_tensor_dim = cast(Shard, fsdp_placement).dim
+
+                    # Newton-Schulz needs the LOCAL number of experts after EP sharding,
+                    # so each block corresponds to one complete expert.
+                    for i, p in shard_placements:
+                        if i != fsdp_mesh_dim and cast(Shard, p).dim == sharded_tensor_dim:
+                            assert ns_num_experts % device_mesh.size(i) == 0
+                            ns_num_experts = ns_num_experts // device_mesh.size(i)
+
+                # Optimization: if each FSDP rank already holds complete experts,
+                # we can skip all-to-all and orthogonalize locally.
+                skip_communication = False
+                use_subgroup_allgather = False
+                subgroup_process_group: ProcessGroup | None = None
+
+                if sharded_mesh_dim is not None and ns_num_experts > 1:
+                    fsdp_size = device_mesh.size(sharded_mesh_dim)
+
+                    if ns_num_experts % fsdp_size == 0:
+                        # Case A: each rank holds complete experts → zero communication
+                        ns_num_experts = ns_num_experts // fsdp_size
+                        sharded_mesh_dim = None
+                        sharded_tensor_dim = None
+                        skip_communication = True
+
+                    elif fsdp_size % ns_num_experts == 0:
+                        # Case B: each expert spans a sub-group of ranks → sub-group all-gather.
+                        # No len(mesh_params) guard: a deep MoE whose expert params fill a whole
+                        # batch must not fall back to the full-group all-to-all + AGRS remainder,
+                        # which reconstructs the whole multi-expert matrix on every rank and blows
+                        # up memory (upstream measured on GLM-5.2: 76 fused expert weights over a
+                        # 64-rank FSDP mesh). The sub-group path orthogonalizes per param
+                        # (batch_size=1), trading extra kernel launches for bounded memory.
+                        sg_size = fsdp_size // ns_num_experts
+                        ns_num_experts = 1  # After all-gather each rank has 1 complete expert
+                        use_subgroup_allgather = True
+                        cache_key = (id(device_mesh), sharded_mesh_dim, sg_size)
+                        subgroup_process_group = self._subgroup_cache[cache_key]
+
+                # Derive process_group from the group's device_mesh
+                if skip_communication or use_subgroup_allgather:
+                    group_process_group = None
+
+                elif sharded_mesh_dim is not None:
+                    group_process_group = device_mesh.get_group(sharded_mesh_dim)
+
+                else:
+                    # Not sharded on any active mesh dim; fall back to FSDP mesh dim
+                    fsdp_dim = self._find_fsdp_mesh_dim(device_mesh)
+
+                    if fsdp_dim is not None:
+                        group_process_group = device_mesh.get_group(fsdp_dim)
+
+                    else:
+                        group_process_group = None
+
+                group_world_size = group_process_group.size() if group_process_group is not None else 1
+
+                # Create batches within this mesh group
                 for params in create_param_batches(
                     mesh_params,
-                    batch_size=plan.world_size,
-                    extra_group_key=self._muon_split_sizes.get,
+                    batch_size=group_world_size,
+                    extra_group_key=self._muon_layout_key,
                 ):
-                    yield self._build_muon_task(group, params, plan, algo_name)
+                    gradients: list[Tensor] = [g for p in params if (g := p.grad) is not None]
+                    assert len(gradients) == len(params), "Some gradients became None after filtering"
 
-    def _resolve_mesh_comm_plan(
-        self,
-        device_mesh: DeviceMesh,
-        placements: tuple[Placement, ...],
-        num_experts: int,
-    ) -> _MuonMeshCommPlan:
-        """Resolve the sharding topology and communication strategy shared by
-        every batch drawn from this (device_mesh, placements) group.
+                    states = [self._get_or_initialize_state(p, algo_name) for p in params]
 
-        This mesh-topology metadata is independent of parameter shape, so it is
-        resolved once per group; shape-dependent metadata is resolved per batch
-        in `_build_muon_task`.
-        """
-        # Step 1: locate the sharded mesh dim(s) and the tensor dim(s) they shard.
-        # Skip any Shard() placements on size-1 mesh dimension = Replicate()
-        shard_placements = [(i, p) for i, p in enumerate(placements) if p.is_shard() and device_mesh.size(i) > 1]
+                    momentums = [s["momentum"] for s in states]
+                    host_momentums = None
+                    if self._swap_optimizer:
+                        host_momentums = maybe_to_local(momentums)
+                        momentums = [m.to(g.device, non_blocking=True) for m, g in zip(host_momentums, gradients)]
+                    lr_ratios = [
+                        1.0 if self._uses_internal_lr_ratio(p) else s["lr_ratio"] for p, s in zip(params, states)
+                    ]
+                    assert len(set(lr_ratios)) == 1, f"Found different lr_ratios: {set(lr_ratios)}"
+                    update_extra_scale = 1.0
+                    if (
+                        fp32_update_scaling
+                        and group["adjust_lr"] == "rms_norm"
+                        and not self._uses_internal_lr_ratio(params[0])
+                    ):
+                        shape = params[0].shape
+                        rows, cols = (
+                            (shape[0], params[0].numel() // shape[0])
+                            if flatten and len(shape) >= 3
+                            else (shape[-2] // num_experts, shape[-1])
+                        )
+                        lr_ratios = [math.sqrt(max(rows, cols))] * len(params)
+                        update_extra_scale = group["extra_scale_factor"]
 
-        if not shard_placements:
-            # Nothing is effectively sharded (e.g. a single-rank FSDP mesh): every rank owns
-            # the whole parameter, so orthogonalize locally without any communication.
-            return _MuonMeshCommPlan(
-                comm_strategy="local",
-                comm_pg=None,
-                world_size=1,
-                sharded_tensor_dim=None,
-                non_fsdp_shard_factor=1,
-                num_experts=num_experts,
-            )
+                    split_sizes = self._muon_split_sizes.get(params[0])
+                    qkv_split_shapes = self._muon_qkv_split_shapes.get(params[0])
+                    assert all(self._muon_split_sizes.get(p) == split_sizes for p in params)
+                    assert all(self._muon_qkv_split_shapes.get(p) == qkv_split_shapes for p in params)
+                    newton_schulz_func = self._newton_schulz_func
+                    if split_sizes is not None:
+                        newton_schulz_func = partial(
+                            _muonsplit_newton_schulz,
+                            newton_schulz_func=self._newton_schulz_func,
+                            split_sizes=split_sizes,
+                            fp32_scaling=fp32_update_scaling,
+                            adjust_lr=group["adjust_lr"],
+                            extra_scale_factor=group.get("extra_scale_factor", 0.2),
+                        )
+                    elif qkv_split_shapes is not None:
+                        newton_schulz_func = partial(
+                            _muon_qkv_newton_schulz,
+                            newton_schulz_func=self._newton_schulz_func,
+                            qkv_split_shapes=qkv_split_shapes,
+                            fp32_scaling=fp32_update_scaling,
+                            adjust_lr=group["adjust_lr"],
+                            extra_scale_factor=group.get("extra_scale_factor", 0.2),
+                        )
 
-        if len(shard_placements) > 2:
-            raise NotImplementedError(
-                f"Muon optimizer supports at most 2 active shard dimensions (EP + FSDP), "
-                f"got {len(shard_placements)}. Tensor parallelism is not yet supported."
-            )
+                    ns_output_dtype = self._newton_schulz_output_dtype
+                    if ns_output_dtype is not None:
+                        if fp32_update_scaling and (split_sizes is not None or qkv_split_shapes is not None):
+                            ns_output_dtype = torch.float32
+                        if split_sizes is not None and sum(split_sizes) < params[0].shape[-2]:
+                            # Split control-row padding retains the pre-NS dtype.
+                            input_dtype = torch.float32 if self._muon_options[0] == "ema" else torch.bfloat16
+                            ns_output_dtype = torch.promote_types(ns_output_dtype, input_dtype)
 
-        ns_num_experts = num_experts
-        # AGRS/all-to-all run inside the FSDP group, so their global shard dimension
-        # must exclude any other mesh dimension that shards the same tensor dimension
-        # (EP in the MoE case).
-        non_fsdp_shard_factor = 1
+                    is_remainder = len(params) < group_world_size
+                    # When all-to-all is disabled, every sharded batch uses AGRS. Otherwise remainder
+                    # batches follow the configured strategy: current AGRS behavior or the original
+                    # zero-padded all-to-all behavior.
+                    use_agrs = (
+                        (not self._enable_all2all or (is_remainder and self._remainder_strategy == "agrs"))
+                        and sharded_tensor_dim is not None
+                        and group_process_group is not None
+                    )
 
-        if len(shard_placements) == 1:
-            # Standard case: single shard dim (FSDP only, or FSDP+EP with Replicate on EP)
-            sharded_mesh_dim, shard_placement = shard_placements[0]
-            sharded_tensor_dim = cast(Shard, shard_placement).dim
-        else:
-            # Multi-shard case: FSDP + EP for MoE params.
-            # Identify FSDP mesh dim by name and use it for all-to-all.
-            fsdp_mesh_dim = self._find_fsdp_mesh_dim(device_mesh)
-            if fsdp_mesh_dim is None:
-                raise RuntimeError(
-                    "Could not identify FSDP mesh dimension for multi-shard DTensor. "
-                    "Ensure the DTensor device mesh has a dimension named 'fsdp'."
-                )
+                    if use_agrs:
+                        # AG+RS path: handles remainder batches and all-to-all-disabled clusters
+                        yield AsyncTask(
+                            muon_update_batch_async(
+                                X=params,
+                                G=gradients,
+                                M=momentums,
+                                M_host=host_momentums,
+                                lr=lr,
+                                lr_ratio=lr_ratios[0],
+                                momentum=mu,
+                                weight_decay=weight_decay,
+                                epsilon=epsilon,
+                                nesterov=nesterov,
+                                flatten=flatten,
+                                newton_schulz_func=newton_schulz_func,
+                                comm_strategy="agrs",
+                                ns_output_dtype=ns_output_dtype,
+                                shard_dim=sharded_tensor_dim,
+                                process_group=group_process_group,
+                                num_experts=ns_num_experts,
+                                pre_orthogonalize_fn=self._pre_orthogonalize_fn,
+                                fp32_update_scaling=fp32_update_scaling,
+                                extra_scale_factor=update_extra_scale,
+                                update_observer=getattr(self, "_update_observer", None),
+                            )
+                        )
 
-            sharded_mesh_dim = fsdp_mesh_dim
-            sharded_tensor_dim = cast(Shard, placements[fsdp_mesh_dim]).dim
+                    else:
+                        # Non-AGRS path. Remainder batches using ``pad_all2all`` are padded to
+                        # ``group_world_size`` by ``muon_update_batch_async``.
+                        if skip_communication:
+                            comm_strategy: Literal["agrs", "subgroup_allgather", "all_to_all", "local"] = "local"
+                            comm_pg: ProcessGroup | None = None
+                        elif use_subgroup_allgather:
+                            comm_strategy = "subgroup_allgather"
+                            comm_pg = subgroup_process_group
+                        elif sharded_tensor_dim is not None:
+                            comm_strategy = "all_to_all"
+                            comm_pg = group_process_group
+                        else:
+                            comm_strategy = "local"
+                            comm_pg = group_process_group
 
-            # Exactly 2 shard placements are validated above, and one of them is
-            # `fsdp_mesh_dim`, so the other is the EP mesh dim, found by elimination.
-            ep_mesh_dim, ep_placement = next((i, p) for i, p in shard_placements if i != fsdp_mesh_dim)
-
-            # Newton-Schulz needs the LOCAL number of experts after EP sharding, so each
-            # block corresponds to one complete expert. The DTensor dimension itself is
-            # shape-dependent and resolved per batch in `_build_muon_task`.
-            if cast(Shard, ep_placement).dim == sharded_tensor_dim:
-                # EP shards the same tensor dimension as FSDP: fold its size into the
-                # factor used to recover the FSDP-visible (as opposed to global) size.
-                non_fsdp_shard_factor = device_mesh.size(ep_mesh_dim)
-                assert ns_num_experts % non_fsdp_shard_factor == 0
-                ns_num_experts //= non_fsdp_shard_factor
-
-        # Step 2: expert-locality optimizations — when an FSDP rank already holds complete
-        # experts (or a whole expert is shared by just a few ranks), the full-group
-        # all-to-all of step 3 can be replaced by something cheaper.
-        #
-        # Strategy cost, on GLM-5.2 (78 layers - 3 dense + 1 MTP = 76 fused expert weights,
-        # 256 experts, hidden 6144, moe_intermediate 2048) with fsdp_size=64 and EP=16: the
-        # w1w3 group counts num_experts = 2 * 256, so E = 512 / EP = 32 local experts, hence
-        # sub-groups of sg = fsdp_size / E = 2 ranks, one expert block = 2048x6144 = 25 MB in
-        # bf16 and a full FSDP-visible matrix M = E * block = 806 MB. Each entry is the
-        # transient allocated on *every* rank, and AsyncRuntime keeps 3 tasks in flight:
-        #
-        #   strategy            batch  transient per rank                       GLM-5.2
-        #   agrs (remainder)    R=12   ~4 * R * M (all-gather, reconstruct,     ~30-40 GB
-        #                              zeros_like per non-owned matrix,
-        #                              reduce-scatter copy)
-        #   all_to_all          64     ~4 * M + Newton-Schulz intermediates     ~3.2 GB
-        #   subgroup_allgather  1      ~4 * block                               ~100 MB
-        #
-        # E * sg == fsdp_size, so the sub-group path pays sg x the Newton-Schulz FLOPs
-        # (~0.1 s/step here) to save E x the memory — the compute penalty is smallest exactly
-        # where the memory pressure is highest.
-        fsdp_size = device_mesh.size(sharded_mesh_dim)
-
-        if ns_num_experts > 1 and ns_num_experts % fsdp_size == 0:
-            # Each rank holds complete experts → zero communication, and each task batches
-            # a single param (world_size=1) holding `ns_num_experts // fsdp_size` experts.
-            return _MuonMeshCommPlan(
-                comm_strategy="local",
-                comm_pg=None,
-                world_size=1,
-                sharded_tensor_dim=None,
-                non_fsdp_shard_factor=1,
-                num_experts=ns_num_experts // fsdp_size,
-            )
-
-        if ns_num_experts > 1 and fsdp_size % ns_num_experts == 0:
-            # Each expert spans a sub-group of ranks → sub-group all-gather, after which
-            # every rank holds exactly 1 complete expert. This is the intended MoE path no
-            # matter how many params the group holds: a rank only ever reconstructs a single
-            # expert, so peak memory stays bounded, whereas the step-3 all-to-all would
-            # reconstruct the whole multi-expert matrix. Tasks still batch a single param
-            # (world_size=1) but communicate within the sub-group, not the whole FSDP group.
-            subgroup_size = fsdp_size // ns_num_experts
-            return _MuonMeshCommPlan(
-                comm_strategy="subgroup_allgather",
-                comm_pg=self._subgroup_cache[(id(device_mesh), sharded_mesh_dim, subgroup_size)],
-                world_size=1,
-                sharded_tensor_dim=sharded_tensor_dim,
-                non_fsdp_shard_factor=non_fsdp_shard_factor,
-                num_experts=1,
-            )
-
-        # Step 3: general case — every rank holds a shard of each matrix, so they are
-        # exchanged across the sharded (FSDP) group. The group size is also the batching
-        # target, the padding target and the remainder threshold in `_build_muon_task`.
-        comm_pg = device_mesh.get_group(sharded_mesh_dim)
-        return _MuonMeshCommPlan(
-            comm_strategy="all_to_all",
-            comm_pg=comm_pg,
-            world_size=comm_pg.size(),
-            sharded_tensor_dim=sharded_tensor_dim,
-            non_fsdp_shard_factor=non_fsdp_shard_factor,
-            num_experts=ns_num_experts,
-        )
-
-    def _param_lr_ratio(self, param: Tensor, group: dict[str, Any]) -> float:
-        # MuonSplit scales each logical block inside its orthogonalization callback.
-        if param in self._muon_split_sizes:
-            return 1.0
-
-        matrix_shape = _muon_matrix_shape(
-            tuple(param.shape),
-            flatten=group["flatten"],
-            num_experts=group.get("num_experts", 1),
-        )
-        return _get_muon_lr_ratio(matrix_shape[-2], matrix_shape[-1], group["adjust_lr"])
-
-    def _build_muon_task(
-        self,
-        group: dict,
-        params: list[Tensor],
-        plan: _MuonMeshCommPlan,
-        algo_name: str,
-    ) -> "AsyncTask":
-        """Resolve batch-specific (shape-dependent) metadata and build the
-        AsyncTask for one shape-homogeneous batch of Muon parameters."""
-        # Step 1: resolve the FSDP-visible shard dimension for this batch's shape
-        # (the EP-adjusted `non_fsdp_shard_factor` itself is shape-independent).
-        # None when this mesh group isn't sharded on a tensor dim ("local" strategy);
-        # required whenever the batch communicates via "agrs" or "all_to_all".
-        global_shard_dim_size: int | None = None
-        if plan.sharded_tensor_dim is not None:
-            full_shard_dim_size = params[0].size(plan.sharded_tensor_dim)
-            assert full_shard_dim_size % plan.non_fsdp_shard_factor == 0
-            global_shard_dim_size = full_shard_dim_size // plan.non_fsdp_shard_factor
-
-        # Step 2: gather this batch's gradients and per-parameter optimizer state.
-        gradients: list[Tensor] = [g for p in params if (g := p.grad) is not None]
-        assert len(gradients) == len(params), "Some gradients became None after filtering"
-
-        states = [self._get_or_initialize_state(p, algo_name) for p in params]
-        momentums = [s["momentum"] for s in states]
-        host_momentums = None
-        if self._swap_optimizer:
-            host_momentums = maybe_to_local(momentums)
-            momentums = [m.to(g.device, non_blocking=True) for m, g in zip(host_momentums, gradients)]
-        # Use original global shapes before communication or to_local(), and the
-        # current group configuration (including values restored from a checkpoint).
-        lr_ratios = [self._param_lr_ratio(p, group) for p in params]
-        assert len(set(lr_ratios)) == 1, f"Found different lr_ratios: {set(lr_ratios)}"
-        for state, lr_ratio in zip(states, lr_ratios):
-            # Keep the saved ratio aligned with the value used for this update.
-            state["lr_ratio"] = lr_ratio
-
-        # Step 3: pick the Newton-Schulz callback — MuonSplit parameters orthogonalize
-        # each logical row block independently, everything else uses the plain callback.
-        split_sizes = self._muon_split_sizes.get(params[0])
-        assert all(self._muon_split_sizes.get(p) == split_sizes for p in params)
-        newton_schulz_func = self._newton_schulz_func
-        if split_sizes is not None:
-            newton_schulz_func = partial(
-                _muonsplit_newton_schulz,
-                newton_schulz_func=self._newton_schulz_func,
-                split_sizes=split_sizes,
-                adjust_lr=group["adjust_lr"],
-            )
-
-        # Step 4: re-route a remainder (or all-to-all-disabled) batch away from all_to_all,
-        # and pick the padding target — only strategies that map one matrix onto every rank
-        # need the batch padded up to the group size.
-        is_remainder = len(params) < plan.world_size
-        batch_comm_strategy: MuonCommStrategy = plan.comm_strategy
-        if plan.comm_strategy == "all_to_all":
-            if not self._enable_all2all:
-                batch_comm_strategy = "agrs"
-            elif is_remainder and self._remainder_strategy != "pad_all2all":
-                # Only "pad_all2all" pads a partial batch out to the group size; the other two
-                # strategies name a batch strategy that takes the batch as it stands.
-                batch_comm_strategy = self._remainder_strategy
-        batch_size = None if batch_comm_strategy in ("agrs", "ragged_all_to_all") else plan.world_size
-
-        # Step 5: assemble the AsyncTask, which starts running immediately up to its
-        # first yielded communication point (see `AsyncTask.__init__`).
-        return AsyncTask(
-            muon_update_batch_async(
-                X=params,
-                G=gradients,
-                M=momentums,
-                batch_size=batch_size,
-                lr=torch.tensor(group["lr"]),
-                lr_ratio=lr_ratios[0],
-                momentum=torch.tensor(group["mu"]),
-                weight_decay=torch.tensor(group["weight_decay"]),
-                epsilon=torch.tensor(group["epsilon"]),
-                nesterov=group["nesterov"],
-                flatten=group["flatten"],
-                newton_schulz_func=newton_schulz_func,
-                comm_strategy=batch_comm_strategy,
-                shard_dim=plan.sharded_tensor_dim,
-                process_group=plan.comm_pg,
-                num_experts=plan.num_experts,
-                global_shard_dim_size=global_shard_dim_size,
-                M_host=host_momentums,
-            )
-        )
+                        yield AsyncTask(
+                            muon_update_batch_async(
+                                X=params,
+                                G=gradients,
+                                M=momentums,
+                                M_host=host_momentums,
+                                batch_size=group_world_size,
+                                lr=lr,
+                                lr_ratio=lr_ratios[0],
+                                momentum=mu,
+                                weight_decay=weight_decay,
+                                epsilon=epsilon,
+                                nesterov=nesterov,
+                                flatten=flatten,
+                                newton_schulz_func=newton_schulz_func,
+                                comm_strategy=comm_strategy,
+                                shard_dim=sharded_tensor_dim,
+                                process_group=comm_pg,
+                                num_experts=ns_num_experts,
+                                pre_orthogonalize_fn=self._pre_orthogonalize_fn,
+                                fp32_update_scaling=fp32_update_scaling,
+                                extra_scale_factor=update_extra_scale,
+                                update_observer=getattr(self, "_update_observer", None),
+                            )
+                        )
 
     def _create_adamw_tasks(
         self,
@@ -1000,28 +1249,33 @@ class Muon(Optimizer):
                 momentums = [m.to(p.device, non_blocking=True) for m, p in zip(momentums, local_params)]
                 variances = [v.to(p.device, non_blocking=True) for v, p in zip(variances, local_params)]
 
-            lr = torch.tensor(group["lr"])
-            beta1 = torch.tensor(group["beta1"])
-            beta2 = torch.tensor(group["beta2"])
-            weight_decay = torch.tensor(group["weight_decay"])
+            # Scalar hyperparameters: NPU requires them on the parameter
+            # device (a CPU scalar tensor trips the NPU device check);
+            # CUDA keeps the base CPU-scalar semantics unchanged.
+            _scalar_device = local_params[0].device if get_device() == "npu" else None
+            lr = torch.tensor(group["lr"], device=_scalar_device)
+            beta1 = torch.tensor(group["beta1"], device=_scalar_device)
+            beta2 = torch.tensor(group["beta2"], device=_scalar_device)
+            weight_decay = torch.tensor(group["weight_decay"], device=_scalar_device)
             epsilon = group["epsilon"]  # Keep as float
 
             step = group["step"]  # Keep as int
 
+            update_fn = adamw_update_foreach_async if group.get("adamw_foreach", True) else adamw_update_serial_async
             yield AsyncTask(
-                adamw_update_foreach_async(
+                update_fn(
                     X=local_params,
                     G=maybe_to_local(gradients),
                     M=momentums,
                     V=variances,
+                    M_host=host_momentums,
+                    V_host=host_variances,
                     lr=lr,
                     beta1=beta1,
                     beta2=beta2,
                     weight_decay=weight_decay,
                     step=step,
                     epsilon=epsilon,
-                    M_host=host_momentums,
-                    V_host=host_variances,
                 )
             )
 
@@ -1032,19 +1286,23 @@ def muon_update_batch_async(
     M: list[Tensor],  # Momentum buffer (modified in place)
     lr: Tensor,  # Learning rate (scalar tensor)
     lr_ratio: float,  # Pre-computed lr adjustment ratio
-    momentum: Tensor,  # Momentum factor (scalar tensor)
+    momentum: float | Tensor,  # Momentum factor
     weight_decay: Tensor,  # Weight decay (scalar tensor)
-    epsilon: Tensor,  # Epsilon (scalar tensor)
+    epsilon: float,  # Epsilon (scalar; Newton-Schulz uses clamp_min, which rejects a CPU tensor)
     nesterov: bool,  # Whether to use Nesterov momentum
     flatten: bool,  # Whether to flatten 3D+ tensors to 2D
     newton_schulz_func: Callable,  # Newton-Schulz function for orthogonalization
-    comm_strategy: MuonCommStrategy,
+    comm_strategy: Literal["agrs", "subgroup_allgather", "all_to_all", "local"],
     shard_dim: int | None = None,  # Shard dimension for DTensor (if applicable)
     process_group: ProcessGroup | None = None,  # Unified process group for communication
     num_experts: int = 1,  # Number of experts for MoE models
     batch_size: int | None = None,  # If set, pad X/G/M to this size with zeros
-    global_shard_dim_size: int | None = None,  # FSDP-visible shard dim; required for "agrs"/"all_to_all"
-    M_host: list[Tensor] | None = None,  # Authoritative pinned host momentum when swapping
+    pre_orthogonalize_fn: Callable | None = None,
+    fp32_update_scaling: bool = False,
+    extra_scale_factor: float = 1.0,
+    ns_output_dtype: torch.dtype | None = None,
+    update_observer: Callable | None = None,
+    M_host: list[Tensor] | None = None,
 ) -> Generator[None, None, None]:
     """Batched version of Muon update.
 
@@ -1067,22 +1325,23 @@ def muon_update_batch_async(
 
     assert len(X) == len(G)
     assert len(X) == len(M)
-    if comm_strategy in ("agrs", "ragged_all_to_all"):
-        assert len(X) <= world_size, f"{comm_strategy} requires batch size <= world_size, got {len(X)} > {world_size}"
+    if comm_strategy == "agrs":
+        assert len(X) <= world_size, f"AGRS requires batch size <= world_size, got {len(X)} > {world_size}"
     elif comm_strategy == "subgroup_allgather":
         assert len(X) == 1, "subgroup_allgather expects a single-element batch"
     else:
         assert len(X) == world_size
 
     # Update momentum and compute the inputs for orthogonalization
-    U = muon_update_pre_orthogonalize(
+    prepare_update = muon_update_pre_orthogonalize if pre_orthogonalize_fn is None else pre_orthogonalize_fn
+    U = prepare_update(
         G=maybe_to_local(G),
         M=maybe_to_local(M),
         momentum=momentum,
         nesterov=nesterov,
     )
+
     if M_host is not None:
-        # Orthogonalization only reads U; copy momentum back while communication runs.
         for host, updated in zip(M_host, maybe_to_local(M)):
             host.copy_(updated, non_blocking=True)
 
@@ -1090,18 +1349,18 @@ def muon_update_batch_async(
     if comm_strategy == "agrs":
         assert shard_dim is not None, "shard_dim must be provided for AGRS path"
         assert process_group is not None, "process_group must be provided for AGRS path"
-        assert global_shard_dim_size is not None, "global_shard_dim_size must be provided for AGRS path"
         assert isinstance(X[0], DTensor), "X should contain DTensors"
         assert not isinstance(U[0], DTensor), "U should contain local shards"
         U = yield from _agrs_orthogonalize(
             U,
             shard_dim,
-            global_shard_dim_size,
+            X[0].size(shard_dim),
             process_group,
             newton_schulz_func,
             flatten,
             epsilon,
             num_experts,
+            ns_output_dtype,
         )
     elif comm_strategy == "subgroup_allgather":
         assert shard_dim is not None, "shard_dim must be provided for subgroup_allgather path"
@@ -1117,31 +1376,14 @@ def muon_update_batch_async(
             epsilon,
             num_experts,
         )
-    elif comm_strategy == "ragged_all_to_all":
-        assert shard_dim is not None, "shard_dim must be provided for ragged_all_to_all path"
-        assert process_group is not None, "process_group must be provided for ragged_all_to_all path"
-        assert global_shard_dim_size is not None, "global_shard_dim_size must be provided for ragged_all_to_all path"
-        assert isinstance(X[0], DTensor), "X should contain DTensors"
-        assert not isinstance(U[0], DTensor), "U should contain local shards"
-        U = yield from _ragged_all_to_all_orthogonalize(
-            U,
-            shard_dim,
-            global_shard_dim_size,
-            process_group,
-            newton_schulz_func,
-            flatten,
-            epsilon,
-            num_experts,
-        )
     elif comm_strategy == "all_to_all":
         assert shard_dim is not None, "shard_dim must be provided for all_to_all path"
         assert process_group is not None, "process_group must be provided for all_to_all path"
-        assert global_shard_dim_size is not None, "global_shard_dim_size must be provided for all_to_all path"
         assert isinstance(X[0], DTensor), "X should contain DTensors"
         assert not isinstance(U[0], DTensor), "U should contain local shards"
         U = yield from _all_to_all_orthogonalize(
             U,
-            global_shard_dim_size,
+            X[0].size(shard_dim),
             shard_dim,
             process_group,
             newton_schulz_func,
@@ -1159,6 +1401,13 @@ def muon_update_batch_async(
             num_experts,
         )
 
+    if fp32_update_scaling:
+        observe = None if update_observer is None else lambda values, quantity: update_observer(X, values, quantity)
+        muon_update_post_orthogonalize_fp32(
+            maybe_to_local(X), U, lr, lr_ratio, extra_scale_factor, weight_decay, update_observer=observe
+        )
+        return
+
     # Compute adjusted learning rate
     adjusted_lr = lr * lr_ratio
 
@@ -1172,13 +1421,6 @@ def muon_update_batch_async(
     )
 
 
-def _shard_sizes(global_shard_dim_size: int, world_size: int) -> list[int]:
-    # DTensor splits a dimension into chunks of ceil(size / world_size), so trailing ranks can
-    # own a short shard or none at all.
-    chunk = (global_shard_dim_size + world_size - 1) // world_size
-    return [max(0, min((r + 1) * chunk, global_shard_dim_size) - r * chunk) for r in range(world_size)]
-
-
 def _agrs_orthogonalize(
     U: list[Tensor],
     shard_dim: int,
@@ -1186,8 +1428,9 @@ def _agrs_orthogonalize(
     process_group: ProcessGroup,
     newton_schulz_func: Callable,
     flatten: bool,
-    epsilon: Tensor,
+    epsilon: float,
     num_experts: int,
+    ns_output_dtype: torch.dtype | None = None,
 ) -> Generator[None, None, list[Tensor]]:
     R = len(U)
     W = process_group.size()
@@ -1249,7 +1492,7 @@ def _agrs_orthogonalize(
                 )
             )
         else:
-            ns_results.append(torch.zeros_like(full_params[i]))
+            ns_results.append(torch.zeros_like(full_params[i], dtype=ns_output_dtype))
 
     del full_params
 
@@ -1283,7 +1526,7 @@ def _agrs_orthogonalize(
 
     work = dist.reduce_scatter_tensor(
         rs_flat_out,
-        rs_flat_in,
+        rs_flat_in.reshape(-1),
         op=dist.ReduceOp.SUM,
         group=process_group,
         async_op=True,
@@ -1304,7 +1547,7 @@ def _subgroup_orthogonalize(
     process_group: ProcessGroup,
     newton_schulz_func: Callable,
     flatten: bool,
-    epsilon: Tensor,
+    epsilon: float,
     num_experts: int,
 ) -> Generator[None, None, list[Tensor]]:
     # Sub-group all-gather path: reconstruct a complete expert from a small
@@ -1353,7 +1596,7 @@ def _all_to_all_orthogonalize(
     process_group: ProcessGroup,
     newton_schulz_func: Callable,
     flatten: bool,
-    epsilon: Tensor,
+    epsilon: float,
     num_experts: int,
 ) -> Generator[None, None, list[Tensor]]:
     world_size = process_group.size()
@@ -1430,7 +1673,12 @@ def _all_to_all_orthogonalize(
         # Calculate padded shard size (ceil division) so all ranks have same-sized tensors
         padded_shard_size = (global_shard_dim_size + world_size - 1) // world_size
 
-        local_sizes = _shard_sizes(global_shard_dim_size, world_size)
+        # Compute true local sizes for each rank using DTensor's sharding logic
+        local_sizes = []
+        for r in range(world_size):
+            start = r * padded_shard_size
+            end = min((r + 1) * padded_shard_size, global_shard_dim_size)
+            local_sizes.append(max(0, end - start))
 
         # Pad all local shards to the same size for uniform all-to-all
         U_padded = []
@@ -1562,67 +1810,12 @@ def _all_to_all_orthogonalize(
         return U_result
 
 
-def _ragged_all_to_all_orthogonalize(
-    U: list[Tensor],
-    shard_dim: int,
-    global_shard_dim_size: int,
-    process_group: ProcessGroup,
-    newton_schulz_func: Callable,
-    flatten: bool,
-    epsilon: Tensor,
-    num_experts: int,
-) -> Generator[None, None, list[Tensor]]:
-    # Remainder batch of R < world_size matrices. The split sizes route every rank's shards to
-    # the R ranks that assemble a matrix, so — unlike the padded all-to-all — no zero shards are
-    # exchanged and the remaining ranks neither hold a full matrix nor orthogonalize one. Every
-    # rank still enters both collectives, the idle ones with empty buffers. Uneven sharding needs
-    # no special case either: the split sizes carry each rank's true shard length.
-    world_size = process_group.size()
-    busy = process_group.rank() < len(U)
-    shard_sizes = _shard_sizes(global_shard_dim_size, world_size)
-    my_shard_size = shard_sizes[process_group.rank()]
-
-    # all_to_all_single splits along dim 0, so the sharded dimension has to lead. FSDP shards
-    # dim 0, which makes every movedim here a no-op view.
-    send = torch.cat([u.movedim(shard_dim, 0) for u in U]).contiguous()
-    tail_shape = send.shape[1:]
-    send_splits = [my_shard_size] * len(U) + [0] * (world_size - len(U))
-    recv_splits = shard_sizes if busy else [0] * world_size
-
-    recv = torch.empty((global_shard_dim_size if busy else 0, *tail_shape), dtype=send.dtype, device=send.device)
-    work = dist.all_to_all_single(recv, send, recv_splits, send_splits, group=process_group, async_op=True)
-    yield
-    work.wait()  # type: ignore[union-attr]
-
-    if busy:
-        # Shards arrive in rank order, which is exactly their order along the sharded dimension.
-        single_matrix = muon_update_newton_schulz(
-            recv.movedim(0, shard_dim).contiguous(),
-            newton_schulz_func=newton_schulz_func,
-            flatten=flatten,
-            epsilon=epsilon,
-            num_experts=num_experts,
-        )
-        send_back = single_matrix.movedim(shard_dim, 0).contiguous()
-    else:
-        send_back = recv
-
-    # Mirror image of the forward exchange: what each rank received it now sends back.
-    result = torch.empty_like(send)
-    work = dist.all_to_all_single(result, send_back, send_splits, recv_splits, group=process_group, async_op=True)
-    yield
-    work.wait()  # type: ignore[union-attr]
-
-    shards = result.view(len(U), my_shard_size, *tail_shape).unbind(0)
-    return [shard.movedim(0, shard_dim) for shard in shards]
-
-
 def _local_orthogonalize(
     U: list[Tensor],
     process_group: ProcessGroup | None,
     newton_schulz_func: Callable,
     flatten: bool,
-    epsilon: Tensor,
+    epsilon: float,
     num_experts: int,
 ) -> Generator[None, None, list[Tensor]]:
     world_size = process_group.size() if process_group is not None else 1
@@ -1679,11 +1872,32 @@ def adamw_update_foreach_async(
 ) -> Generator[None, None, None]:
     """Async wrapper around foreach AdamW update."""
     adamw_update_foreach(X, G, M, V, lr, beta1, beta2, weight_decay, step, epsilon)
-    if M_host is not None:
-        for host, updated in zip(M_host, M):
+    if M_host is not None and V_host is not None:
+        for host, updated in zip(M_host + V_host, M + V):
             host.copy_(updated, non_blocking=True)
-    if V_host is not None:
-        for host, updated in zip(V_host, V):
+    yield
+
+
+def adamw_update_serial_async(
+    X: list[Tensor],
+    G: list[Tensor],
+    M: list[Tensor],
+    V: list[Tensor],
+    lr: Tensor,
+    beta1: Tensor,
+    beta2: Tensor,
+    weight_decay: Tensor,
+    step: int,
+    epsilon: float,
+    M_host: list[Tensor] | None = None,
+    V_host: list[Tensor] | None = None,
+) -> Generator[None, None, None]:
+    """Run AdamW fallback updates one parameter at a time to bound
+    temporaries."""
+    for param, grad, momentum, variance in zip(X, G, M, V):
+        adamw_update(param, grad, momentum, variance, lr, beta1, beta2, weight_decay, step, epsilon)
+    if M_host is not None and V_host is not None:
+        for host, updated in zip(M_host + V_host, M + V):
             host.copy_(updated, non_blocking=True)
     yield
 
@@ -1691,7 +1905,7 @@ def adamw_update_foreach_async(
 def muon_update_pre_orthogonalize(
     G: list[Tensor],
     M: list[Tensor],
-    momentum: Tensor,
+    momentum: float | Tensor,
     nesterov: bool,
 ) -> list[Tensor]:
     """Update momentum with gradient and compute the input to
@@ -1736,42 +1950,36 @@ def muon_update_newton_schulz(
     X: Tensor,
     newton_schulz_func: Callable,
     flatten: bool,
-    epsilon: Tensor,
+    epsilon: float,
     num_experts: int = 1,
 ) -> Tensor:
-    """Reshape ``X`` to 2D/3D via :func:`_muon_matrix_shape` and call Newton-
-    Schulz.
-
-    The NS callback receives either one matrix ``[rows, cols]`` or a batch
-    ``[batch, rows, cols]``, and must not reinterpret the tensor through
-    ``num_experts``.
-    """
+    """Flatten the input tensor if needed and call the Newton-Schulz
+    function."""
     original_shape = X.shape
-    matrix_shape = _muon_matrix_shape(
-        tuple(X.shape),
-        flatten=flatten,
-        num_experts=num_experts,
-    )
-    matrices = X.reshape(matrix_shape)
-    return newton_schulz_func(matrices, epsilon=epsilon).reshape(original_shape)
+    if flatten and X.ndim >= 3:
+        # Flatten 3D+ tensors to 2D matrix
+        X = X.flatten(start_dim=1)
+    elif X.ndim >= 4:
+        # Given 4D+ batch, flatten to 3D batch
+        X = X.flatten(end_dim=-3)
+
+    return newton_schulz_func(X, epsilon=epsilon, num_experts=num_experts).reshape(original_shape)
 
 
 def _muonsplit_newton_schulz(
     X: Tensor,
     epsilon: float | Tensor,
+    num_experts: int,
     *,
     newton_schulz_func: Callable,
     split_sizes: tuple[int, ...],
     adjust_lr: Literal["rms_norm", "spectral_norm", "none"],
+    extra_scale_factor: float = 0.2,
+    fp32_scaling: bool = False,
 ) -> Tensor:
-    """Orthogonalize and scale unequal logical row blocks independently.
-
-    Matches the NS callback contract used by :func:`muon_update_newton_schulz`:
-    ``func(matrices, epsilon=...)`` with no ``num_experts`` argument. MuonSplit is
-    only registered for regular 2D params (``num_experts == 1``) at ``Muon`` init.
-    """
-    if X.ndim != 2:
-        raise ValueError(f"MuonSplit expects one 2D matrix, got shape={tuple(X.shape)}")
+    """Orthogonalize and scale unequal logical row blocks independently."""
+    if X.ndim != 2 or num_experts != 1:
+        raise ValueError(f"MuonSplit expects one 2D matrix, got shape={tuple(X.shape)}, num_experts={num_experts}")
 
     logical_rows = sum(split_sizes)
     if logical_rows > X.size(-2):
@@ -1784,12 +1992,18 @@ def _muonsplit_newton_schulz(
 
     results: dict[int, Tensor] = {}
     for size, indexed_chunks in chunks_by_size.items():
-        batch = torch.stack([chunk for _, chunk in indexed_chunks], dim=0)
-        batch = newton_schulz_func(batch, epsilon=epsilon)
-        lr_ratio = _get_muon_lr_ratio(size, X.size(-1), adjust_lr)
-        if lr_ratio != 1.0:
-            batch.mul_(lr_ratio)
-        for (index, _), result in zip(indexed_chunks, batch.unbind(0)):
+        batch = torch.cat([chunk for _, chunk in indexed_chunks], dim=-2)
+        batch = newton_schulz_func(batch, epsilon=epsilon, num_experts=len(indexed_chunks))
+        if fp32_scaling:
+            batch = batch.float()
+            batch.mul_(_get_muon_lr_ratio(size, X.size(-1), adjust_lr, 1.0))
+            if adjust_lr == "rms_norm":
+                batch.mul_(extra_scale_factor)
+        else:
+            lr_ratio = _get_muon_lr_ratio(size, X.size(-1), adjust_lr, extra_scale_factor)
+            if lr_ratio != 1.0:
+                batch.mul_(lr_ratio)
+        for (index, _), result in zip(indexed_chunks, batch.split(size, dim=-2)):
             results[index] = result
 
     output = torch.cat([results[index] for index in range(len(split_sizes))], dim=-2)
@@ -1799,36 +2013,112 @@ def _muonsplit_newton_schulz(
     return output
 
 
-def zeropower_via_newtonschulz5(G: Tensor, epsilon: float = 1e-7):
-    """Newton-Schulz iteration to approximate the orthogonalization of ``G``.
+def _muon_qkv_newton_schulz(
+    X: Tensor,
+    epsilon: float | Tensor,
+    num_experts: int,
+    *,
+    newton_schulz_func: Callable,
+    qkv_split_shapes: tuple[int, int, int],
+    adjust_lr: Literal["rms_norm", "spectral_norm", "none"],
+    extra_scale_factor: float = 0.2,
+    fp32_scaling: bool = False,
+) -> Tensor:
+    """Orthogonalize head-interleaved Q, K, and V as role-gathered matrices.
 
-    Handles both a single matrix and a batch of matrices. For MoE / MuonSplit,
-    each logical matrix is orthogonalized independently rather than treating a
-    concatenated wide/tall tensor as one matrix. Layout is decided upstream by
-    :func:`_muon_matrix_shape` (or an explicit 2D/3D caller); this function does
-    not take ``num_experts`` and never reinterprets the leading dimension.
+    The weight rows repeat ``(q_rows, k_rows, v_rows)`` once per query group.
+    All Q blocks are gathered into one matrix and orthogonalized together; K and V
+    are handled the same way. The spectral scale uses the gathered matrix shape.
+    """
+    if X.ndim != 2 or num_experts != 1:
+        raise ValueError(
+            f"QKV Muon split expects one 2D matrix, got shape={tuple(X.shape)}, num_experts={num_experts}"
+        )
+    if len(qkv_split_shapes) != 3 or any(size <= 0 for size in qkv_split_shapes):
+        raise ValueError(f"Invalid QKV split shapes: {qkv_split_shapes}")
 
-    Algorithm:
-    1. Accept ``G`` as ``[rows, cols]`` (one matrix) or ``[batch, rows, cols]``
-       (batch of independent matrices). 4D+ is not supported. A 2D input is
-       temporarily viewed as ``[1, rows, cols]`` inside this function only, so
-       the batched kernel path is shared by both ranks; the returned tensor
-       matches the input rank.
-    2. Optionally transpose each matrix when ``rows > cols`` for cheaper Gram
-       products, then normalize so each matrix has spectral norm at most 1.
-    3. Run the fixed 5-step Newton-Schulz polynomial with batched matmul ``@``,
-       which applies independently on each batch element.
-    4. Undo the optional transpose and return a tensor with the same shape as
-       ``G``.
+    rows, cols = X.shape
+    group_rows = sum(qkv_split_shapes)
+    if rows % group_rows != 0:
+        raise ValueError(f"QKV split {qkv_split_shapes} does not tile shape {tuple(X.shape)}")
+    num_groups = rows // group_rows
+    grouped = X.view(num_groups, group_rows, cols)
+    restored: list[Tensor] = []
+    for part in grouped.split(qkv_split_shapes, dim=1):
+        matrix = part.reshape(num_groups * part.shape[1], cols)
+        orth = newton_schulz_func(matrix, epsilon=epsilon, num_experts=1)
+        if fp32_scaling:
+            orth = orth.float().mul(_get_muon_lr_ratio(matrix.shape[-2], matrix.shape[-1], adjust_lr, 1.0))
+            if adjust_lr == "rms_norm":
+                orth.mul_(extra_scale_factor)
+        else:
+            lr_ratio = _get_muon_lr_ratio(matrix.shape[-2], matrix.shape[-1], adjust_lr, extra_scale_factor)
+            if lr_ratio != 1.0:
+                orth = orth.mul(lr_ratio)
+        restored.append(orth.view(num_groups, part.shape[1], cols))
+    return torch.cat(restored, dim=1).reshape(rows, cols)
 
-    Equivalence:
-    - 2D input: NS on that one matrix.
-    - 3D input ``[B, M, N]``: equivalent to stacking ``B`` independent 2D NS
-      results; each slice has its own spectral-norm scaling.
+
+class _CUDAGraphNewtonSchulz:
+    """Cache local Newton-Schulz graphs for the lifetime of one optimizer."""
+
+    def __init__(self):
+        self.graphs: dict[tuple, tuple[torch.cuda.CUDAGraph, Tensor, Tensor, Tensor]] = {}
+
+    def __call__(self, value: Tensor, epsilon: float = 1e-7, num_experts: int = 1) -> Tensor:
+        if not value.is_cuda:
+            return zeropower_via_newtonschulz5(value, epsilon, num_experts)
+        with torch.cuda.device(value.device):
+            stream = torch.cuda.current_stream()
+            key = (value.shape, value.stride(), value.dtype, value.device, epsilon, num_experts, stream.cuda_stream)
+            entry = self.graphs.get(key)
+            if entry is None:
+                static_input = torch.empty_like(value)
+                static_input.copy_(value)
+                reference = zeropower_via_newtonschulz5(value, epsilon, num_experts)
+                # The graph needs stable device storage for the scalar as well as the matrix.
+                floor = torch.as_tensor(epsilon, device=value.device, dtype=torch.float32)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+                    output = zeropower_via_newtonschulz5(static_input, floor, num_experts)
+                graph.replay()
+                if not torch.equal(reference, output):
+                    raise RuntimeError("Captured Newton-Schulz output differs from eager")
+                self.graphs[key] = (graph, static_input, output, floor)
+            else:
+                graph, static_input, output, _ = entry
+                static_input.copy_(value)
+                graph.replay()
+            # The next replay overwrites the graph-owned output.
+            return output.clone()
+
+
+def zeropower_via_newtonschulz5(G: Tensor, epsilon: float | Tensor = 1e-7, num_experts: int = 1):
+    """Newton-Schulz iteration to approximate the orthogonalization of X.
+
+    This function handles both regular matrices and MoE expert weight matrices.
+    For MoE models, each expert's weight matrix is orthogonalized independently,
+    rather than orthogonalizing the concatenated large matrix.
+
+    Unified algorithm for both cases:
+    1. Reshape input to (num_experts, M, N) - for regular case this is (1, M, N)
+    2. Apply Newton-Schulz iteration to each expert matrix independently using
+       batch matrix multiplication
+    3. Reshape back to original shape
+
+    Mathematical equivalence:
+    - num_experts=1:  X.view(1, M, N) -> process -> X.view(M, N)
+      This is mathematically equivalent to processing X directly, but allows
+      unified code path with the MoE case.
+    - num_experts>1:  X.view(num_experts, M, N) -> process each expert -> X.view(num_experts*M, N)
+      Each expert matrix is orthogonalized independently with its own spectral norm.
 
     Args:
-        G: Tensor of shape ``[rows, cols]`` or ``[batch, rows, cols]``.
+        G: Input tensor to orthogonalize. Shape: (num_experts * M, N) for MoE,
+           or (M, N) for regular matrices.
         epsilon: Small value to avoid division by zero.
+        num_experts: Number of experts for MoE models. Default 1 for regular matrices.
+            When > 1, the input is treated as concatenated expert matrices.
     """
     # Newton-Schulz constants - fixed coefficients for 5th order iteration
     ns_consts = [
@@ -1839,30 +2129,122 @@ def zeropower_via_newtonschulz5(G: Tensor, epsilon: float = 1e-7):
         (2.8366, -3.0525, 1.2012),
     ]
 
-    squeeze_batch = False
-    if G.ndim == 2:
-        G = G.unsqueeze(0)
-        squeeze_batch = True
+    # Compute the input scale in FP32 before converting to BF16.  Computing
+    # the norm after the cast makes the normalization factor depend on BF16
+    # quantization (and can noticeably distort small updates).
+    G = G.float()
+    original_shape = G.shape
 
-    X = G.to(dtype=torch.bfloat16)
+    # Unified handling: reshape to (num_experts, M, N) for both cases
+    # For regular case (num_experts=1), this adds a batch dimension of size 1
+    N = G.size(-1)
+    X = G.view(num_experts, -1, N)
 
     # Transpose if needed (when rows > cols) for numerical stability in NS iteration
     # This ensures X @ X.mT produces a smaller square matrix
     need_transpose = X.size(-2) > X.size(-1)
     if need_transpose:
-        X = X.mT
+        X = X.mT  # (num_experts, N, M) if rows > cols, else (num_experts, M, N)
 
-    # Ensure spectral norm is at most 1 for each matrix independently
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) + epsilon)
+    # Ensure spectral norm is at most 1 for each expert matrix independently
+    # norm shape: (num_experts, 1, 1) - each expert has its own normalization factor
+    norm = X.norm(dim=(-2, -1), keepdim=True)
+    epsilon_tensor = torch.as_tensor(epsilon, device=norm.device, dtype=norm.dtype)
+    norm = torch.maximum(norm, epsilon_tensor)
+    X = (X / norm).to(dtype=torch.bfloat16)
 
-    # Newton-Schulz iteration over independent batch matrices via `@`
+    # Newton-Schulz iteration: orthogonalize each expert matrix
+    # Using batch matrix multiplication (@) to process all experts in parallel
     for a, b, c in ns_consts:
-        A = X @ X.mT
+        # A = X @ X^T: compute Gram matrix for each expert
+        A = X @ X.mT  # shape: (num_experts, M, M) or (num_experts, N, N)
+        # B = b * A + c * A @ A: polynomial combination for convergence
         B = b * A + c * (A @ A)
+        # X = a * X + B @ X: update step
         X = a * X + B @ X
 
+    # Undo transpose if applied
     if need_transpose:
         X = X.mT
-    if squeeze_batch:
-        X = X.squeeze(0)
+
+    # Reshape back to original shape: (num_experts, M, N) -> (num_experts * M, N)
+    X = X.view(original_shape)
+
     return X
+
+
+# EMA/FP16 implementation adapted from IamMI's c190e6e848caaab30c4080208ea5e6dcfaa1a778.
+def ema_momentum(G: list[Tensor], M: list[Tensor], momentum: float | Tensor, nesterov: bool) -> list[Tensor]:
+    """EMA in FP32; communicate FP32 updates before the FP16 Polar Express
+    iteration."""
+    if any(buffer.dtype != torch.float32 for buffer in M):
+        raise ValueError("EMA momentum requires FP32 momentum buffers")
+    gradients = [gradient.float() for gradient in G]
+    beta = float(momentum)
+    torch._foreach_lerp_(M, gradients, 1 - beta)
+    return list(torch._foreach_lerp(gradients, M, beta)) if nesterov else [buffer.clone() for buffer in M]
+
+
+def muon_update_post_orthogonalize_fp32(
+    X: list[Tensor],
+    U: list[Tensor],
+    base_lr: Tensor,
+    lr_ratio: float,
+    extra_scale_factor: float,
+    weight_decay: Tensor,
+    update_observer: Callable | None = None,
+) -> None:
+    """Apply shape scale, extra scale and learning rate sequentially in
+    FP32."""
+    torch._foreach_mul_(X, 1 - base_lr * weight_decay)
+    updates = [update.float() for update in U]
+    torch._foreach_mul_(updates, lr_ratio)
+    torch._foreach_mul_(updates, extra_scale_factor)
+    if update_observer is not None:
+        update_observer(updates, "q")
+    torch._foreach_mul_(updates, base_lr)
+    if update_observer is not None:
+        update_observer(updates, "u")
+    torch._foreach_sub_(X, updates)
+
+
+# Five-step Polar Express FP16 safety-adjusted coefficients; do not rescale again.
+_POLAR_EXPRESS_FP16 = (
+    (8.3016211071882, -23.542601255350114, 17.192445813932064),
+    (4.147091189536151, -2.9426330142019665, 0.5376755640931676),
+    (4.130021430252459, -2.9382132186728276, 0.5382772060875889),
+    (4.061024755325337, -2.9206730787580946, 0.5409061714108644),
+    (3.789967491110737, -2.826338524833549, 0.5466544182984341),
+)
+
+
+def fp16_polar_express_5(G: Tensor, epsilon: float = 1e-7, num_experts: int = 1):
+    """Five Polar Express steps: FP32 norm -> FP16 iteration -> FP32 output.
+
+    A single logical matrix uses addmm, matching Megatron's 2D path. Fused
+    experts use baddbmm with an independent Frobenius norm per expert.
+    """
+    if G.ndim not in (2, 3) or num_experts < 1 or (G.numel() // G.shape[-1]) % num_experts:
+        raise ValueError(f"Expected complete expert matrices, got {G.shape}, {num_experts=}")
+    original_shape = G.shape
+    X = G.float()
+    if num_experts > 1 or G.ndim == 3:
+        X = X.reshape(num_experts, -1, G.shape[-1])
+    transpose = X.shape[-2] > X.shape[-1]
+    if transpose:
+        X = X.mT
+    X = (X / X.norm(p=2, dim=(-2, -1), keepdim=True).clamp_min(epsilon)).half()
+    # An outer autocast context must not select BF16 for the explicit FP16 NS.
+    with torch.autocast(device_type=G.device.type, enabled=False):
+        for a, b, c in _POLAR_EXPRESS_FP16:
+            A = X @ X.mT
+            if X.ndim == 2:
+                B = torch.addmm(A, A, A, beta=b, alpha=c)
+                X = torch.addmm(X, B, X, beta=a)
+            else:
+                B = torch.baddbmm(A, A, A, beta=b, alpha=c)
+                X = torch.baddbmm(X, B, X, beta=a)
+    X = X.float()
+    if transpose:
+        X = X.mT
+    return X.reshape(original_shape)

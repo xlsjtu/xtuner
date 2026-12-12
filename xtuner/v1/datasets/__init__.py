@@ -1,3 +1,4 @@
+from .attention_balanced_sampler import AttentionBalancedSampler
 from .build import build_dataloader, build_datasets
 from .collator import fake_collator, intern_s1_vl_sft_collator, qwen3_vl_sft_collator, sft_llm_collator
 from .config import (
@@ -10,14 +11,8 @@ from .config import (
 )
 from .ftdp import FTDPTokenizeFnConfig, FtdpTokenizeFunction
 from .jsonl import JsonlDataset
-from .mllm_tokenize_fn import (
-    Glm53VLTokenizeFnConfig,
-    Glm53VLTokenizeFunction,
-    InternS1VLTokenizeFnConfig,
-    InternS1VLTokenizeFunction,
-    Qwen3VLTokenizeFnConfig,
-    Qwen3VLTokenizeFunction,
-)
+from .megatron_indexed import MegatronIndexedDataset, resolve_megatron_prefixes
+from .ncp_packed import NCPPackedDataset, ncp_packed_collator
 from .packing import ExpandSoftPackDataset, HardPackDataset, MLLMPretrainHybridPackDataset, _LegacySoftPackDataset
 from .preset_pack import PresetPackDataset
 from .preset_sampler import PresetSampler
@@ -34,6 +29,19 @@ from .utils import CachableTokenizeFunction, calculate_file_sha256, calculate_xx
 from .vlm_jsonl import VLMJsonlDataset
 
 
+def __getattr__(name: str):
+    if name in {
+        "InternS1VLTokenizeFnConfig",
+        "InternS1VLTokenizeFunction",
+        "Qwen3VLTokenizeFnConfig",
+        "Qwen3VLTokenizeFunction",
+    }:
+        from . import mllm_tokenize_fn
+
+        return getattr(mllm_tokenize_fn, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 from . import _hardcode_patch  # isort: skip
 
 
@@ -41,6 +49,10 @@ __all__ = [
     "PresetPackDataset",
     "PresetSampler",
     "JsonlDataset",
+    "MegatronIndexedDataset",
+    "NCPPackedDataset",
+    "ncp_packed_collator",
+    "resolve_megatron_prefixes",
     "CachableTokenizeFunction",
     "calculate_file_sha256",
     "calculate_xxhash",
@@ -54,6 +66,7 @@ __all__ = [
     "PretrainTokenizeFunctionConfig",
     "PretrainTokenizeFunction",
     "ParallelSampler",
+    "AttentionBalancedSampler",
     "LengthGroupedSampler",
     "build_datasets",
     "build_dataloader",
@@ -64,8 +77,6 @@ __all__ = [
     "FtdpTokenizeFunction",
     "InternS1VLTokenizeFunction",
     "Qwen3VLTokenizeFnConfig",
-    "Glm53VLTokenizeFnConfig",
-    "Glm53VLTokenizeFunction",
     "Qwen3VLTokenizeFunction",
     "VLMJsonlDataset",
     "FTDPTokenizeFnConfig",

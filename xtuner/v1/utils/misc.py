@@ -27,22 +27,12 @@ logger = get_logger()
 XTUNER_DETERMINISTIC = os.getenv("XTUNER_DETERMINISTIC") == "true"
 
 
-def set_deterministic():
-    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
-    # Inductor 有两个独立的 reduction 调优入口：dynamic rblock 会在 precompile 后调整
-    # launcher，而 INNER reduction 会在 deterministic 检查前返回 persistent/contiguous
-    # 多个候选，由 runtime benchmark 选出配置。确定性模式必须同时关闭前者并固定后者。
-    # Triton compile subprocess 不会继承 Python monkey patch，因此也要在当前进程串行编译，
-    # 避免不同 rank/run 采用不同的浮点累加顺序。
+def _pin_inductor_reduction_configs():
     os.environ["TORCHINDUCTOR_DYNAMIC_SCALE_RBLOCK"] = "0"
-    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
     from torch._inductor import config as inductor_config
     from torch._inductor.runtime import triton_heuristics
 
     inductor_config.dynamic_scale_rblock = False
-    inductor_config.compile_threads = 1
-    torch.use_deterministic_algorithms(True, warn_only=True)
-
     original_reduction_configs = triton_heuristics._reduction_configs
     if not getattr(original_reduction_configs, "_xtuner_deterministic_patched", False):
 
@@ -56,6 +46,38 @@ def set_deterministic():
             original_reduction_configs,
         )
         triton_heuristics._reduction_configs = deterministic_reduction_configs
+
+
+def configure_inductor_reduction_policy():
+    policy = os.getenv("XTUNER_INDUCTOR_REDUCTION_POLICY")
+    if policy is None:
+        policy = "pinned" if XTUNER_DETERMINISTIC else "auto"
+    if policy not in ("auto", "pinned"):
+        raise ValueError("XTUNER_INDUCTOR_REDUCTION_POLICY must be 'auto' or 'pinned'")
+    if XTUNER_DETERMINISTIC and policy != "pinned":
+        raise ValueError("XTUNER_INDUCTOR_REDUCTION_POLICY must be 'pinned' when XTUNER_DETERMINISTIC=true")
+    if policy == "pinned":
+        _pin_inductor_reduction_configs()
+
+
+def set_deterministic():
+    os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
+    # Triton compile subprocess 不会继承 Python monkey patch，因此也要在当前进程串行编译，
+    # 避免不同 rank/run 采用不同的浮点累加顺序。
+    os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+    from torch._inductor import config as inductor_config
+
+    inductor_config.compile_threads = 1
+    # Shape-padding benchmarks may select different GEMM reduction orders
+    # across cold compilations, even when deterministic algorithms are enabled.
+    inductor_config.shape_padding = False
+    # Automatic static-to-dynamic promotion depends on input history and can
+    # change FP32 reduction order after resuming in a fresh process.
+    torch._dynamo.config.automatic_dynamic_shapes = False
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    if os.getenv("XTUNER_DETERMINISTIC_FILL_UNINITIALIZED_MEMORY") == "0":
+        torch.utils.deterministic.fill_uninitialized_memory = False
+    _pin_inductor_reduction_configs()
 
 
 # https://github.com/python/cpython/issues/82300#issuecomment-2169035092
@@ -145,8 +167,10 @@ def record_git_info(staged_path: Path, unstaged_path: Path) -> Annotated[str, "C
         return "null"
 
     commit = str(repo.commit())
-    staged = repo.git.diff("--cached")
-    unstaged = repo.git.diff()
+    from .experiment_artifacts import redact_git_patch
+
+    staged = redact_git_patch(repo.git.diff("--cached"))
+    unstaged = redact_git_patch(repo.git.diff())
 
     with staged_path.open("w") as f:
         f.write(staged)

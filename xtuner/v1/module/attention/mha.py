@@ -18,6 +18,7 @@ from xtuner.v1.module.rope import RopeScalingConfig
 from xtuner.v1.ops import AttnOpOutputs, flash_attn_varlen_func, get_apply_rotary_emb, get_attn_impl_fn
 from xtuner.v1.ops.comm.all_to_all import ulysses_all_to_all
 from xtuner.v1.utils import XTUNER_DETERMINISTIC, get_device, get_logger, log_rank0
+from xtuner.v1.utils.training_metrics import active_moe_stability, record, record_sigmoid
 
 from ..linear import build_linear
 from ..rms_norm import RMSNorm
@@ -223,6 +224,8 @@ class MultiHeadAttention(nn.Module):
 
         cos, sin = position_embeddings
         query_states, key_states = self.apply_rotary_emb(query_states, key_states, cos, sin)
+        record(self, "attention/query_rope", query_states, token_dim=2)
+        record(self, "attention/key_rope", key_states, token_dim=2)
 
         # TODO: support sliding attention in prefilling
         assert self.window_size == (-1, -1), "Sliding attention in prefilling is not supported yet."
@@ -284,6 +287,8 @@ class MultiHeadAttention(nn.Module):
 
         cos, sin = position_embeddings
         query_states, key_states = self.apply_rotary_emb(query_states, key_states, cos, sin)
+        record(self, "attention/query_rope", query_states, token_dim=2)
+        record(self, "attention/key_rope", key_states, token_dim=2)
 
         seq_lens_k = seq_ctx.seq_lens_k
         block_table = seq_ctx.block_table
@@ -317,6 +322,7 @@ class MultiHeadAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
+        mudd_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> AttnOutputs:
         """Forward pass for the Multi-Head Attention module.
 
@@ -338,17 +344,21 @@ class MultiHeadAttention(nn.Module):
         """
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
+        query_input, key_input, value_input = mudd_inputs if mudd_inputs is not None else (hidden_states,) * 3
 
         if self.with_gate:
             query_states, gate = torch.chunk(
-                self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
+                self.q_proj(query_input).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
             )
             gate = gate.reshape(*input_shape, -1)
         else:
             gate = None
-            query_states = self.q_proj(hidden_states).view(hidden_shape)  # [b, seq,  n_head, head_dim]
-        key_states = self.k_proj(hidden_states).view(hidden_shape)
-        value_states = self.v_proj(hidden_states).view(hidden_shape)
+            query_states = self.q_proj(query_input).view(hidden_shape)  # [b, seq,  n_head, head_dim]
+        key_states = self.k_proj(key_input).view(hidden_shape)
+        value_states = self.v_proj(value_input).view(hidden_shape)
+        record(self, "attention/query", query_states)
+        record(self, "attention/key", key_states)
+        record(self, "attention/value", value_states)
 
         if self.qk_norm:
             query_states = self.q_norm(query_states)
@@ -361,6 +371,8 @@ class MultiHeadAttention(nn.Module):
         cos, sin = position_embeddings
 
         query_states, key_states = self.apply_rotary_emb(query_states, key_states, cos, sin)
+        record(self, "attention/query_rope", query_states, token_dim=2)
+        record(self, "attention/key_rope", key_states, token_dim=2)
 
         if seq_ctx.sequence_parallel_mesh and seq_ctx.sequence_parallel_mesh.size() > 1:
             sp_size = seq_ctx.sequence_parallel_mesh.size()
@@ -401,6 +413,12 @@ class MultiHeadAttention(nn.Module):
                 sinks = self.sinks
             kwargs["s_aux"] = sinks
         # [b, n_head, seq, head_dim]
+        stability = active_moe_stability()
+        if stability is not None:
+            assert self.layer_idx is not None
+            stability.observe_attention(
+                self.layer_idx, query_states, key_states, seq_ctx.cu_seq_lens_q, seq_ctx.num_padding, self.scaling
+            )
         attn_op_outputs = self.attn_impl_func(
             query_states,
             key_states,
@@ -427,8 +445,11 @@ class MultiHeadAttention(nn.Module):
             )
 
         raw_output = raw_output.reshape(*input_shape, -1).contiguous()
+        record(self, "attention/core_output", raw_output)
         if self.with_gate:
             assert gate is not None
+            record(self, "attention/output_gate", gate)
+            record_sigmoid(self, "attention/output_gate_sigmoid", gate)
             raw_output = raw_output * torch.sigmoid(gate)
 
         projected_output = self.o_proj(raw_output)
@@ -470,6 +491,7 @@ class MultiHeadAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         seq_ctx: SequenceContext,
+        mudd_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> AttnOutputs: ...
 
     __call__ = nn.Module.__call__

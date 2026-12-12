@@ -1,12 +1,17 @@
+import os
+import os
 import re
+from pathlib import Path
 from typing import Literal
 
 import torch
 from pydantic import Field, computed_field
-from typing_extensions import override
+from typing_extensions import Self, override
 
+from transformers import PretrainedConfig
 from xtuner.v1.model.base import (
     DEFAULT_FLOAT8_CFG,
+    HFSaveCfg,
     TorchCompileOption,
 )
 from xtuner.v1.model.moe.moe import BalancingLossConfig, MoEConfig, ZLossConfig, use_moe_ep_compile_cfg
@@ -36,12 +41,30 @@ MOE_NON_EP_COMPILE_CFG: dict[str, TorchCompileOption] = {
     **DEFAULT_FLOAT8_CFG,
 }
 
+if os.environ.get("NCP_SKIP_MOEBLOCK_COMPILE") == "1":
+    # The fullgraph MoEBlock graph is the one that recompiles once per
+    # router_w1 shape and is followed by the native backward-compile crash.
+    # Let the block run eager while keeping the inner fullgraph targets.
+    MOE_NON_EP_COMPILE_CFG.pop("xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward")
+
+if os.environ.get("NCP_EMULATE_PRECISION_CASTS") == "1":
+    # Keep the original BF16 rounding of explicit casts in fused kernels.
+    # NCP docs: zero-centered RMSNorm weight + 1 otherwise stays FP32 in the
+    # fused graph and can amplify grad_norm spikes.
+    for _compile_option in MOE_NON_EP_COMPILE_CFG.values():
+        _compile_option.setdefault("options", {})["emulate_precision_casts"] = True
+
 MOE_EP_COMPILE_CFG = MOE_NON_EP_COMPILE_CFG.copy()
-MOE_EP_COMPILE_CFG.pop("xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward")
+MOE_EP_COMPILE_CFG.pop("xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward", None)
+
+SONICMOE_COMPILE_CFG = MOE_NON_EP_COMPILE_CFG.copy()
+SONICMOE_COMPILE_CFG.pop("xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward", None)
 
 
 class Qwen3_5_VLTextMoE(Qwen3VLTextMoE):
-    def _model_hf_keys(self, key: str) -> list[str]:
+    def to_hf_key_list(self, key: str) -> list[str]:
+        if key.startswith("longcat_ngram."):
+            return ["model.language_model." + key]
         # Handle MTP parameters
         if key.startswith("mtp_block."):
             # Remove "mtp_block." prefix
@@ -51,6 +74,9 @@ class Qwen3_5_VLTextMoE(Qwen3VLTextMoE):
             # xtuner: mtp_block.layers.{idx}.decoder_layer.{param}
             # HF: mtp.layers.{idx}.{param}
             key = re.sub(r"layers\.(\d+)\.decoder_layer\.", r"layers.\1.", key)
+            mtp_layer_type = self.config.mtp_config.decoder_layer_type or self.config.layers_type[-1]  # type: ignore[union-attr]
+            if mtp_layer_type == "linear_attention":
+                key = key.replace("self_attn", "linear_attn")
 
             # Handle MTP normalization layers
             # xtuner: mtp_block.layers.{idx}.enorm -> HF: mtp.pre_fc_norm_embedding
@@ -163,6 +189,8 @@ class Qwen3_5_VLTextMoE(Qwen3VLTextMoE):
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
+        if self.config.expert_backend == "sonicmoe":
+            return SONICMOE_COMPILE_CFG
         if use_moe_ep_compile_cfg(self.config):
             return MOE_EP_COMPILE_CFG
         else:
@@ -170,8 +198,36 @@ class Qwen3_5_VLTextMoE(Qwen3VLTextMoE):
 
 
 class Qwen3_5_VLTextMoEConfig(MoEConfig):
+    bos_token_id: int | None = None
     with_shared_expert_gate: bool = True
     rms_norm_type: Literal["default", "zero_centered"] = "zero_centered"
+    # Keep GDN decay parameters in FP32 during FSDP forward and HF export.
+    hf_save_cfg: HFSaveCfg = HFSaveCfg(
+        fp32_keys_pattern=[
+            r"model(?:\.language_model)?\.layers\.\d+\.linear_attn\.norm\.weight",
+            r"model(?:\.language_model)?\.layers\.\d+\.linear_attn\.A_log",
+            r"model(?:\.language_model)?\.layers\.\d+\.linear_attn\.dt_bias",
+            r"^mtp\.layers\.\d+\.linear_attn\.norm\.weight$",
+            r"^mtp\.layers\.\d+\.linear_attn\.A_log$",
+            r"^mtp\.layers\.\d+\.linear_attn\.dt_bias$",
+        ],
+    )
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path) -> Self:
+        """Read the official text architecture and optional LongCat
+        configuration."""
+        from xtuner.v1.module.longcat_ngram.hf_config import read_qwen35_hf_config
+
+        return cls(**read_qwen35_hf_config(str(hf_path), moe=True, nested_keys=True))
+
+    @property
+    def hf_config(self) -> PretrainedConfig | None:
+        if self.longcat_ngram is None:
+            return super().hf_config
+        from xtuner.v1.module.longcat_ngram.hf_config import qwen35_hf_config
+
+        return qwen35_hf_config(self, moe=True)
 
     @computed_field
     def layers_type(self) -> list[Literal["full_attention", "linear_attention"]]:

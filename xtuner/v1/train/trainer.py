@@ -2,7 +2,6 @@ import contextlib
 import gc
 import inspect
 import json
-import math
 import os
 import pickle
 import sys
@@ -15,6 +14,7 @@ from pathlib import Path
 from shutil import rmtree
 from typing import (
     Annotated,
+    Any,
     Callable,
     Literal,
     Protocol,
@@ -24,6 +24,7 @@ from typing import (
     overload,
     runtime_checkable,
 )
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -32,22 +33,34 @@ from cyclopts import Parameter
 from mmengine import load
 from mmengine.dist import get_rank, get_world_size
 from mmengine.runner import set_random_seed
-from pydantic import BaseModel, ConfigDict, field_serializer, field_validator, model_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    field_serializer,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from torch.distributed import init_process_group
 from torch.distributed.device_mesh import init_device_mesh
-from torch.optim.lr_scheduler import LambdaLR, LinearLR, SequentialLR
 from typing_extensions import NotRequired, Self, TypedDict
 
 from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
-from xtuner.v1._writer import get_writer
+from xtuner.v1._writer import WandbConfig, WandbWriter, get_writer
 from xtuner.v1.config import FSDPConfig, LRConfig, OptimConfig
+from xtuner.v1.data_proto.micro_batch import pack_micro_batches
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.datasets.config import BaseDataloaderConfig, DataloaderConfig, DatasetConfigList
 from xtuner.v1.engine import TrainEngine
 from xtuner.v1.engine.train_engine import TrainStepInfo
 from xtuner.v1.loss import CELossConfig
 from xtuner.v1.model.base import ModelItem, XTunerBaseModelConfig
+from xtuner.v1.model.dense.concept_olmo import ConceptLMV22VQConfig
+from xtuner.v1.model.dense.concept_olmo_flops import ConceptOlmoMFUCalculator, MFUConfig
 from xtuner.v1.model.moe.moe import MoEConfig
+from xtuner.v1.optim.update_metrics import OptimizerMetricsConfig, OptimizerMetricsRecorder
 from xtuner.v1.patch import (
     patch_dcp_async_daemon_port,
     patch_dcp_save_state_dict,
@@ -61,6 +74,7 @@ from xtuner.v1.utils import (
     XTUNER_DETERMINISTIC,
     ParallelConfigException,
     StrEnum,
+    configure_inductor_reduction_policy,
     get_logger,
     is_hf_model_path,
     log_format,
@@ -71,16 +85,25 @@ from xtuner.v1.utils import (
 )
 from xtuner.v1.utils.async_save_monitor import AsyncSaveMonitor, AsyncSaveWatchItem
 from xtuner.v1.utils.check_health import check_health
-from xtuner.v1.utils.device import get_device, get_device_memory_stats, get_torch_device_module
+from xtuner.v1.utils.device import get_device, get_torch_device_module
 from xtuner.v1.utils.internal_metrics import (
     InternalMetrics,
     InternalMetricsConfig,
     InternalMetricsRecorder,
     flatten_internal_metrics_for_logs,
 )
+from xtuner.v1.utils.lr_scheduler import build_lr_scheduler, load_lr_scheduler_state
 from xtuner.v1.utils.numa_affinity import try_bind_numa
+from xtuner.v1.utils.rng import (
+    capture_rng_state,
+    load_rank_rng_state,
+    publish_rng_metadata,
+    restore_rng_state,
+    save_rank_rng_state,
+)
+from xtuner.v1.utils.training_metrics import TrainingMetricsRecorder
 
-from .sp_batch_broadcast import broadcast_batch, broadcast_control, mirror_base_seed_draw
+from .evaluation import EvaluationConfig, evaluate
 from .toy_tokenizer import UTF8ByteTokenizer
 
 
@@ -118,6 +141,9 @@ class PerformanceStatistics(TypedDict):
     eta_seconds: float
     eta_hms: str
     e2e_train_time: float
+    model_flops_per_step: NotRequired[int]
+    tflops_per_gpu: NotRequired[float]
+    mfu: NotRequired[float]
 
 
 class ExpInfo(BaseModel):
@@ -208,7 +234,7 @@ class XTunerMeta(BaseModel):
             latest_exp_history = latest_exp.history[-1]
             begin = cast(int, latest_exp_history.get("end") or latest_exp_history["begin"])
             exp_dir = Path(latest_exp.exp_dir)
-            git_dir = exp_dir / f"git-info-begin-{begin}"
+            git_dir = exp_dir / f"git-info-begin-{begin}-{uuid4().hex[:12]}"
             if not git_dir.exists():
                 git_dir.mkdir(parents=True, exist_ok=True)
             staged_path, unstaged_path = git_dir / "staged.diff", git_dir / "unstaged.diff"
@@ -388,6 +414,8 @@ class LoadCheckpointConfig(BaseModel):
     checkpoint_path: str | Path | None = None
     load_optimizer_states: bool = True
     load_optimizer_args: bool = True
+    missing_optimizer_state: Literal["error", "initialize_missing"] = "error"
+    load_rng_state: bool = True
     load_dataset: bool = True
     load_scheduler: bool = True
     offload_optimizer_first_step: bool = False
@@ -422,6 +450,7 @@ class TrainerConfig(BaseModel):
     load_checkpoint_cfg: LoadCheckpointConfig = LoadCheckpointConfig()
     strict_load: bool = True
     checkpoint_interval: int | None = -1
+    checkpoint_steps: tuple[PositiveInt, ...] = ()
     checkpoint_maxkeep: int | None = -1
     async_hf_export: bool = False
     skip_checkpoint_validation: bool = False  # Suggest enabled if fsdp_size is larger than 512
@@ -431,13 +460,15 @@ class TrainerConfig(BaseModel):
     check_health_interval: int | None = None
     hf_interval: int | None = None
     hf_max_keep: int | None = None
-    exp_tracker: Literal["tensorboard", "jsonl"] = "jsonl"
+    exp_tracker: Literal["tensorboard", "jsonl", "both"] = "jsonl"
+    wandb_cfg: WandbConfig | None = None
+    evaluation_cfg: EvaluationConfig | None = None
     profile_step: list[int] | int | None = None
-    profile_time_step: list[int] | None = None
-    profile_memory_step: list[int] | None = None
     profile_time: bool = True
     profile_memory: bool = False
     intra_layer_micro_batch: int = 1
+    # Number of collated text packs merged before SP; distinct from GBS / DP.
+    micro_batch_size: int = Field(default=1, ge=1, strict=True)
     seed: int = 42
     dist_backend: str | None = None
     debug: bool = False
@@ -447,6 +478,14 @@ class TrainerConfig(BaseModel):
     grad_norm_dtype: torch.dtype = torch.float32
     hooks_config: HooksConfig = HooksConfig()
     internal_metrics_cfg: InternalMetricsConfig | None = None
+    optimizer_metrics_cfg: OptimizerMetricsConfig | None = None
+    mfu_cfg: MFUConfig | None = None
+
+    @model_validator(mode="after")
+    def _validate_packed_micro_batch(self):
+        if self.micro_batch_size > 1 and self.intra_layer_micro_batch != 1:
+            raise ValueError("Packed micro_batch_size > 1 requires intra_layer_micro_batch=1")
+        return self
 
     @model_validator(mode="after")
     def _convert_work_dir(self):
@@ -505,11 +544,10 @@ class Trainer:
         hf_interval (int | None): Interval for saving Huggingface format checkpoints.
         hf_max_keep (int | None): Maximum number of Huggingface checkpoints to keep.
         profile_step (list[int] | int | None): Step to perform profiling.
-        profile_time_step (list[int] | None): Steps to profile time, defaults to ``profile_step``.
-        profile_memory_step (list[int] | None): Steps to profile memory, defaults to ``profile_step``.
         profile_time (bool): Whether to profile training time.
         profile_memory (bool): Whether to profile memory usage.
         intra_layer_micro_batch (int): Intra-layer micro batch size.
+        micro_batch_size (int): Collated text packs merged before SP per forward; defaults to 1 (no packing).
         seed (int): Random seed for reproducibility.
         debug (bool): Whether to enable debug mode.
         backend (str): Backend for distributed training.
@@ -526,7 +564,10 @@ class Trainer:
     _SAVE_DATALOADER_DIR = "dataloader"
     _SAVE_SCHEDULER_DIR = "lr_scheduler"
     _SAVE_TRAIN_STATE_PATH = "train_state.json"
+    _SAVE_RNG_DIR = "rng"
     _DEFAULT_LOG_DIR = "logs"
+    _evaluation_cfg: EvaluationConfig | None = None
+    _checkpoint_steps: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -560,10 +601,8 @@ class Trainer:
         check_health_interval: int | None = None,
         hf_interval: int | None = None,
         hf_max_keep: int | None = None,
-        exp_tracker: Literal["tensorboard", "jsonl"] = "jsonl",
+        exp_tracker: Literal["tensorboard", "jsonl", "both"] = "jsonl",
         profile_step: list[int] | int | None = None,
-        profile_time_step: list[int] | None = None,
-        profile_memory_step: list[int] | None = None,
         profile_time: bool = True,
         profile_memory: bool = False,
         intra_layer_micro_batch: int = 1,
@@ -577,10 +616,22 @@ class Trainer:
         trainer_cfg: TrainerConfig | None = None,
         hooks_config: HooksConfig = HooksConfig(),
         internal_metrics_cfg: InternalMetricsConfig | None = None,
+        mfu_cfg: MFUConfig | None = None,
+        wandb_cfg: WandbConfig | None = None,
+        evaluation_cfg: EvaluationConfig | None = None,
+        checkpoint_steps: tuple[int, ...] = (),
+        optimizer_metrics_cfg: OptimizerMetricsConfig | None = None,
+        micro_batch_size: int = 1,
     ):
+        if type(micro_batch_size) is not int or micro_batch_size < 1:
+            raise ValueError("micro_batch_size must be a positive integer")
+        if micro_batch_size > 1 and intra_layer_micro_batch != 1:
+            raise ValueError("Packed micro_batch_size > 1 requires intra_layer_micro_batch=1")
+        self._packed_micro_batch_size = micro_batch_size
         self._do_clip = do_clip
         self._grad_norm_dtype = grad_norm_dtype
         self._dataloader_config = dataloader_cfg
+        self._evaluation_cfg = evaluation_cfg
 
         self._total_step = total_step
         self._total_epoch = total_epoch
@@ -608,10 +659,6 @@ class Trainer:
         if isinstance(profile_step, int):
             profile_step = [profile_step]
         self._profile_step = profile_step
-        # A memory snapshot usually belongs to an early step while the time trace belongs to a
-        # steady-state step, so each profiler may override the shared `profile_step`.
-        self._profile_time_step = profile_time_step if profile_time_step is not None else profile_step
-        self._profile_memory_step = profile_memory_step if profile_memory_step is not None else profile_step
         self._profile_time = profile_time
         self._profile_memory = profile_memory
         self._load_from = Path(load_from) if isinstance(load_from, str) else load_from
@@ -620,6 +667,7 @@ class Trainer:
         self._load_from_hf = is_hf_path
 
         self._checkpoint_interval = checkpoint_interval
+        self._checkpoint_steps = checkpoint_steps
         self._checkpoint_maxkeep = checkpoint_maxkeep
         self._init_async_save_resources(async_hf_export=async_hf_export, async_checkpoint=async_checkpoint)
         self._snapshot_interval = snapshot_interval
@@ -668,15 +716,16 @@ class Trainer:
 
         if tokenizer_path is not None:
             self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
+            from xtuner.v1.model.dense.conceptlm_qwen35_9b import ConceptLMQwen35V2Config
+
+            if isinstance(model_cfg, ConceptLMQwen35V2Config):
+                self.tokenizer.model_max_length = model_cfg.max_position_embeddings
+                self.tokenizer.init_kwargs["model_max_length"] = model_cfg.max_position_embeddings
         else:
             self.tokenizer = UTF8ByteTokenizer()
             log_rank0.info(f"Using toy tokenizer: {self.tokenizer}!")
 
         self._load_checkpoint_cfg = self._resolve_load_checkpoint_cfg(self._auto_resume, load_checkpoint_cfg)
-
-        self._exp_tracker = self._init_tracker(
-            exp_tracker, self._log_dir / f"{self._EXP_TRACKING_PATH}/rank{self.rank}"
-        )
 
         self.data_mesh = self._init_data_mesh(
             fsdp_cfg.tp_size,
@@ -685,8 +734,19 @@ class Trainer:
         self.sp_mesh = self.data_mesh["sp"]
 
         if global_batch_size is None:
-            global_batch_size = self.data_mesh["dp"].size() * intra_layer_micro_batch
+            global_batch_size = self.data_mesh["dp"].size() * intra_layer_micro_batch * micro_batch_size
         self._global_batch_size = global_batch_size
+        if micro_batch_size > 1:
+            if self.micro_batch_size % micro_batch_size:
+                raise ParallelConfigException(
+                    f"Packs per DP rank ({self.micro_batch_size}) must be divisible by "
+                    f"packed micro_batch_size ({micro_batch_size})"
+                )
+            log_rank0.info(
+                f"Packing {micro_batch_size} text packs before SP per forward; "
+                f"{self.micro_batch_size // micro_batch_size} forwards per optimizer step"
+            )
+        self._mfu_calculator = self._build_mfu_calculator(model_cfg, mfu_cfg)
 
         self._resolve_model_loss_cfg(model_cfg, loss_cfg)
 
@@ -702,16 +762,6 @@ class Trainer:
                 log_rank0.warning("Outside dataset_cfg will override inner dataset_config_list")
             dataloader_cfg.dataset_config_list = dataset_cfg
 
-        # 仅 mapped DataLoader 开启去重且 SP>1 时改变供数方式；关闭开关或 SP1 保持原路径。
-        # SP batch dedup: only the mapped DataloaderConfig carries the switch, and only
-        # SP>1 re-routes data supply; SP1 or switch-off keeps the original single-copy path.
-        # 当前实现仅支持并验证 TP=1；TP>1 保留现有拒绝分支，不推断其必然失效原因。
-        # This implementation supports and has been validated with TP=1 only; reject TP>1.
-        self._sp_media_dedup = (
-            isinstance(dataloader_cfg, DataloaderConfig) and dataloader_cfg.sp_media_dedup and self.sp_mesh.size() > 1
-        )
-        if self._sp_media_dedup and self.data_mesh["tp"].size() != 1:
-            raise ValueError("SP batch dedup currently requires TP=1")
         self._dataloader = dataloader_cfg.build(
             tokenizer=self.tokenizer,
             dp_mesh=self.data_mesh["dp"],
@@ -719,31 +769,24 @@ class Trainer:
             micro_batch_size=self.micro_batch_size,
             seed=seed,
             total_step=total_step,
-            # 仅该配置的 build 接受 sp_mesh；其他 DataLoader 配置保留原调用签名。
-            # Only the mapped DataloaderConfig.build accepts sp_mesh (for the follower check
-            # inside build); other dataloader config types keep their original signature.
-            **({"sp_mesh": self.sp_mesh} if isinstance(dataloader_cfg, DataloaderConfig) else {}),
         )
+
         # streaming dataloader may override `total_step`, so we may move this check after `build_dataloader` later.
         assert total_epoch is not None or total_step is not None, "`total_epoch` or `total_step` should be set"
         assert total_epoch is None or total_step is None, (
             f"`total_epoch`: {total_epoch}, `total_step`: {total_step} should not be set at the same time"
         )
 
-        # 按 epoch 训练时，follower 没有可求长度的 DataLoader，需同步 leader 长度计算总步数。
-        # total_epoch mode: followers have no DataLoader, so len() exists only on the SP
-        # leader. Broadcast the length inside each SP group and derive total_step locally,
-        # otherwise the total_step property's Sized fallback would fail on dataloader=None.
-        if self._sp_media_dedup and self._total_step is None:
-            loader_len = broadcast_control(
-                len(self._dataloader) if self._dataloader is not None else None, self.sp_mesh.get_group()
-            )
-            self._total_step = loader_len * cast(int, self._total_epoch)
-
         if isinstance(load_from, str):
             load_from = Path(load_from)
 
-        self._can_save_hf = model_cfg.hf_config is not None or self._load_from_hf
+        try:
+            self._can_save_hf = model_cfg.hf_config is not None or self._load_from_hf
+        except NotImplementedError as exc:
+            if self._load_from_hf:
+                raise
+            self._can_save_hf = False
+            log_rank0.warning(f"HF export is unavailable; using native DCP checkpoints. Reason: {exc}")
         if not self._can_save_hf:
             assert_info = (
                 f"`hf_interval`: {hf_interval}, `hf_max_keep`: {hf_max_keep} and "
@@ -780,6 +823,7 @@ class Trainer:
             self._snapshot_interval = None
 
         self._offload_optimizer_first_step = False
+        self._pending_rng_state = None
         if self._load_checkpoint_cfg.checkpoint_path is not None:
             self._load_checkpoint()
             self._offload_optimizer_first_step = self._load_checkpoint_cfg.offload_optimizer_first_step
@@ -795,13 +839,31 @@ class Trainer:
             gc.collect()
             DEVICE_MODULE.empty_cache()
             if DEVICE != "cpu":
-                self.logger.info(f"[Checkpoint Resume Memory] {get_device_memory_stats(unit='GB', as_str=True)}")
+                free_memory, total_memory = DEVICE_MODULE.mem_get_info()  # type: ignore[attr-defined]
+                self.logger.info(
+                    "[Checkpoint Resume Memory] "
+                    f"allocated: {DEVICE_MODULE.memory_allocated() / (1024**3):.2f} GB, "  # type: ignore[attr-defined]
+                    f"reserved: {DEVICE_MODULE.memory_reserved() / (1024**3):.2f} GB, "  # type: ignore[attr-defined]
+                    f"free: {free_memory / (1024**3):.2f} GB, total: {total_memory / (1024**3):.2f} GB"
+                )
 
         self.hooks_config = self._setup_hooks(hooks_config=hooks_config)
 
         setup_prober_list(self.exp_dir, self._profile_step, self._engine.model, prober_list)
 
+        self._optimizer_metrics = (
+            OptimizerMetricsRecorder(
+                self._engine.model, self._engine.optimizer, optimizer_metrics_cfg, self.exp_dir / "optimizer-metrics"
+            )
+            if optimizer_metrics_cfg is not None
+            else None
+        )
         self._metrics_recorder = self._maybe_init_model_metrics_recorder(internal_metrics_cfg)
+        if isinstance(self._metrics_recorder, TrainingMetricsRecorder) and self._metrics_recorder.ngram is not None:
+            self._metrics_recorder.ngram.restore_checkpoint(self._load_checkpoint_cfg.checkpoint_path, self.cur_step)
+        self._exp_tracker = self._init_tracker(
+            exp_tracker, self._log_dir / f"{self._EXP_TRACKING_PATH}/rank{self.rank}", wandb_cfg=wandb_cfg
+        )
 
     def _init_async_save_resources(self, *, async_hf_export: bool, async_checkpoint: bool) -> None:
         self._async_hf_export = async_hf_export
@@ -844,6 +906,7 @@ class Trainer:
             load_checkpoint_cfg=config.load_checkpoint_cfg,
             strict_load=config.strict_load,
             checkpoint_interval=config.checkpoint_interval,
+            checkpoint_steps=config.checkpoint_steps,
             checkpoint_maxkeep=config.checkpoint_maxkeep,
             async_hf_export=config.async_hf_export,
             skip_checkpoint_validation=config.skip_checkpoint_validation,
@@ -855,11 +918,10 @@ class Trainer:
             hf_max_keep=config.hf_max_keep,
             exp_tracker=config.exp_tracker,
             profile_step=config.profile_step,
-            profile_time_step=config.profile_time_step,
-            profile_memory_step=config.profile_memory_step,
             profile_time=config.profile_time,
             profile_memory=config.profile_memory,
             intra_layer_micro_batch=config.intra_layer_micro_batch,
+            micro_batch_size=config.micro_batch_size,
             seed=config.seed,
             backend=config.dist_backend,
             debug=config.debug,
@@ -870,17 +932,38 @@ class Trainer:
             hooks_config=config.hooks_config,
             trainer_cfg=config,
             internal_metrics_cfg=config.internal_metrics_cfg,
+            optimizer_metrics_cfg=config.optimizer_metrics_cfg,
+            mfu_cfg=config.mfu_cfg,
+            wandb_cfg=config.wandb_cfg,
+            evaluation_cfg=config.evaluation_cfg,
         )
         self._config = config
         self._print_training_config()
         return self
 
     def fit(self):
+        try:
+            self._fit()
+        finally:
+            try:
+                if self._metrics_recorder:
+                    self._metrics_recorder.close()
+                if getattr(self, "_optimizer_metrics", None) is not None:
+                    self._optimizer_metrics.close()
+            finally:
+                self._exp_tracker.close()
+
+    def _fit(self):
         """Run the training loop.
 
         This method executes the main training loop, iterating through the dataset and performing training steps. It
         handles data loading, forward pass, backward pass, optimization, logging, and checkpointing.
         """
+        if os.environ.get("XTUNER_COMPILE_WARMUP_PLAN"):
+            from xtuner.v1.train.compile_warmup import run as run_compile_warmup
+
+            run_compile_warmup(self)
+
         if self._async_hf_export or self._async_checkpoint:
             self._async_save_monitor.start()
 
@@ -892,32 +975,42 @@ class Trainer:
             ProberList.set_step(self._cur_step + 1)
             DEVICE_MODULE.reset_peak_memory_stats()
 
-            with self._maybe_profiling():
-                engine_input = self._prepare_model_input(data_batch)
-                train_step_info = self._engine.train_step(engine_input)
-                hooks = self.hooks_config.get_hooks(HookStage.AFTER_TRAIN_STEP)
-                for hook in hooks:
-                    hook(
-                        train_step_info=train_step_info,
-                        step=self.cur_step,
-                        epoch=self._cur_epoch,
-                        total_step=self.total_step,
-                        total_epoch=self.total_epoch,
-                    )
+            with self._model_metrics_step():
+                with self._maybe_profiling():
+                    engine_input = self._prepare_model_input(data_batch)
+                    train_step_info = self._engine.train_step(engine_input)
+                    hooks = self.hooks_config.get_hooks(HookStage.AFTER_TRAIN_STEP)
+                    for hook in hooks:
+                        hook(
+                            train_step_info=train_step_info,
+                            step=self.cur_step,
+                            epoch=self._cur_epoch,
+                            total_step=self.total_step,
+                            total_epoch=self.total_epoch,
+                        )
 
-                grad_norm = self._engine.clip_grad_norm(do_clip=self._do_clip, dtype=self._grad_norm_dtype)
-                if self._offload_optimizer_first_step:
-                    self._engine.put_optimizer_to_device(DEVICE)
-                    self._offload_optimizer_first_step = False
-                self._engine.step_optimizer(grad_norm)
+                    grad_norm = self._engine.clip_grad_norm(do_clip=self._do_clip, dtype=self._grad_norm_dtype)
+                    if self._offload_optimizer_first_step:
+                        self._engine.put_optimizer_to_device(DEVICE)
+                        self._offload_optimizer_first_step = False
+                    optimizer_metrics = getattr(self, "_optimizer_metrics", None)
+                    update_scope = (
+                        optimizer_metrics.update(
+                            self.cur_step + 1, self.total_step, grad_norm, self._optim_config.skip_grad_norm_threshold
+                        )
+                        if optimizer_metrics is not None
+                        else contextlib.nullcontext()
+                    )
+                    with update_scope:
+                        self._engine.step_optimizer(grad_norm)
+
+                internal_metrics = self._maybe_pop_model_internal_metrics(engine_input)
 
             time_after_train_step = time.time()
             ProberList.after_step()
 
             data_time = time_before_train_step - time_before_get_data
             step_time = time_after_train_step - time_before_train_step
-
-            internal_metrics = self._maybe_pop_model_internal_metrics(engine_input)
 
             self._cur_step += 1
             step_tokens = train_step_info["step_consumed_tokens"]
@@ -949,10 +1042,13 @@ class Trainer:
             if not ckpt_saved:
                 _ = self._maybe_save(is_snapshot=True)
 
+            evaluation_cfg = self._evaluation_cfg
+            if evaluation_cfg is not None and evaluation_cfg.is_due(self.cur_step, self.total_step):
+                evaluate(self, evaluation_cfg)
+
             time_before_get_data = time.time()
 
-            if self.cur_step % 50 == 0:
-                gc.collect()
+            self._collect_update_garbage()
 
         if self._async_hf_export:
             self._wait_for_pending_async_hf()
@@ -965,13 +1061,14 @@ class Trainer:
         # TODO: Should use flush rather than close
         if self._async_hf_export or self._async_checkpoint:
             self._async_save_monitor.stop()
-        self._exp_tracker.close()
-        if self._metrics_recorder:
-            self._metrics_recorder.close()
         log_rank0.info(f"Training finished in {time.time() - train_begin:.2f} seconds")
         dist.barrier()
 
     def _prepare_model_input(self, data_batch) -> list[ModelItem]:
+        # Packing must precede both SP splitting and loss-context calibration.
+        # MBS=1 intentionally retains the original objects and execution path.
+        if self._packed_micro_batch_size > 1:
+            data_batch = pack_micro_batches(data_batch, self._packed_micro_batch_size)
         seq_ctx_list: list[SequenceContext] = []
 
         # 1. Extract seq_ctx
@@ -1004,12 +1101,25 @@ class Trainer:
     def _maybe_init_model_metrics_recorder(
         self,
         internal_metrics_cfg: InternalMetricsConfig | None,
-    ) -> InternalMetricsRecorder | None:
-        if internal_metrics_cfg and internal_metrics_cfg.internal_metrics_interval:
+    ) -> InternalMetricsRecorder | TrainingMetricsRecorder | None:
+        if internal_metrics_cfg and (
+            internal_metrics_cfg.internal_metrics_interval or internal_metrics_cfg.ngram_metrics_interval
+        ):
             self._internal_metrics_interval = internal_metrics_cfg.internal_metrics_interval
-            assert self._internal_metrics_interval > 0, (
-                "internal_metrics_interval must be greater than zero (or set to `None`)"
-            )
+            if internal_metrics_cfg.collection_mode == "training":
+                if set(internal_metrics_cfg.groups).difference(("A", "B")):
+                    if self._engine.intra_layer_micro_batch != 1 or self._sp_size != 1:
+                        raise ValueError(
+                            "Training activation diagnostics require intra_layer_micro_batch=1 and sp_size=1"
+                        )
+                    if (
+                        getattr(self._engine.model.config, "ep_size", 1) != 1
+                        or getattr(self._engine.model.config, "expert_tp_size", 1) != 1
+                    ):
+                        raise ValueError("Training activation diagnostics require ep_size=1 and expert_tp_size=1")
+                    if "H" in internal_metrics_cfg.groups and self.loss_cfg.mode == "liger":
+                        raise ValueError("Training logits diagnostics do not support the liger loss backend")
+                return TrainingMetricsRecorder(internal_metrics_cfg, self._engine.model)
             torch._dynamo.config.skip_nnmodule_hook_guards = (
                 False  # otherwise the hook will be ignored for compiled modules
             )
@@ -1018,9 +1128,22 @@ class Trainer:
         else:
             return None
 
+    @contextmanager
+    def _model_metrics_step(self):
+        recorder = self._metrics_recorder
+        if isinstance(recorder, TrainingMetricsRecorder):
+            with recorder.step(self.cur_step + 1, self.total_step):
+                with recorder.execution_context(compiled=bool(self._engine.model.compile_cfg)):
+                    yield
+        else:
+            yield
+
     def _maybe_pop_model_internal_metrics(self, data_batches: list[ModelItem]) -> InternalMetrics | None:
         if not self._metrics_recorder:
             return None
+
+        if isinstance(self._metrics_recorder, TrainingMetricsRecorder):
+            return self._metrics_recorder.pop_metrics()
 
         if self._internal_metrics_interval is None:
             return None
@@ -1054,7 +1177,10 @@ class Trainer:
 
     @property
     def micro_batch_size(self) -> int:
-        """Calculate the micro batch size per data parallel rank.
+        """Original pack budget per DP rank and optimizer step (GBS / DP).
+
+        This dataloader budget is independent of TrainerConfig.micro_batch_size,
+        which groups these packs into fewer forwards after collation.
 
         Returns:
             int: Micro batch size for the current rank.
@@ -1089,7 +1215,7 @@ class Trainer:
         """
         if self._total_step is None:
             assert isinstance(self._dataloader, Sized), (
-                f"Epoch-based training requires a sized dataloader, got {type(self._dataloader).__name__}"
+                f"`total_epoch` should be set for a Mapped dataset, but got {self._dataloader.dataset}"
             )
             self._total_step = len(self._dataloader) * cast(int, self._total_epoch)
         return self._total_step
@@ -1130,9 +1256,59 @@ class Trainer:
         logger.add(sys.stderr, format=log_format(rank=get_rank()), level=log_level)
         return logger, log_dir
 
-    def _init_tracker(self, exp_tracker: Literal["tensorboard", "jsonl"], log_dir: Path):
+    def _resolved_training_config(self) -> dict[str, Any]:
+        config = (
+            self._trainer_cfg.model_dump(mode="json", serialize_as_any=True) if self._trainer_cfg is not None else {}
+        )
+        for name, value in {
+            "model_cfg": self._engine.model.config,
+            "dataloader_cfg": self._dataloader_config,
+            "optim_cfg": self._optim_config,
+            "fsdp_cfg": self._fsdp_config,
+            "loss_cfg": self.loss_cfg,
+            "lr_cfg": self._lr_cfg,
+            "load_checkpoint_cfg": self._load_checkpoint_cfg,
+        }.items():
+            config[name] = value.model_dump(mode="json", serialize_as_any=True)
+        config.update(
+            global_batch_size=self.global_batch_size,
+            total_step=self.total_step,
+            total_epoch=self.total_epoch,
+            sp_size=self._sp_size,
+            seed=self._seed,
+            work_dir=str(self.work_dir),
+            log_dir=str(self.log_dir),
+        )
+        config["runtime"] = {
+            "world_size": self.world_size,
+            "micro_batch_size": self.micro_batch_size,
+            "exp_dir": str(self.exp_dir),
+            "start_step": self.cur_step,
+        }
+        return config
+
+    def _init_tracker(
+        self,
+        exp_tracker: Literal["tensorboard", "jsonl", "both"],
+        log_dir: Path,
+        *,
+        wandb_cfg: WandbConfig | None = None,
+    ):
         writer = get_writer(writer_type=exp_tracker, log_dir=log_dir)
-        return writer
+        if wandb_cfg is None or wandb_cfg.mode == "disabled" or self.rank != 0:
+            return writer
+        # Optional SDK initialization must not change the seeded training streams.
+        rng_state = capture_rng_state()
+        try:
+            return WandbWriter(
+                writer,
+                wandb_cfg=wandb_cfg,
+                exp_dir=self.exp_dir,
+                log_dir=log_dir,
+                config=self._resolved_training_config(),
+            )
+        finally:
+            restore_rng_state(rng_state)
 
     def _init_data_mesh(
         self,
@@ -1220,54 +1396,7 @@ class Trainer:
         Returns:
             torch.optim.lr_scheduler.LRScheduler: Configured learning rate scheduler.
         """
-        if lr_cfg.warmup_ratio < 1:
-            warmup_steps = int(lr_cfg.warmup_ratio * scheduler_step)
-        else:
-            warmup_steps = int(lr_cfg.warmup_ratio)
-
-        def warmup_fn(x):
-            return x / warmup_steps if x < warmup_steps else 1
-
-        warmup_scheduler = LambdaLR(self._engine.optimizer, warmup_fn)
-
-        scheduler: torch.optim.lr_scheduler.LRScheduler
-        if lr_cfg.lr_type == "linear":
-            scheduler = LinearLR(
-                self._engine.optimizer,
-                start_factor=1.0,
-                end_factor=lr_cfg.lr_min / self._engine.optimizer.defaults["lr"],
-                total_iters=scheduler_step - warmup_steps,
-            )
-        elif lr_cfg.lr_type == "cosine":
-            # CosineAnnealingLR uses one absolute eta_min for every parameter group,
-            # making a low-LR head converge to the same floor as the base group
-            # (and even increase its LR if its initial LR is below eta_min).
-            # Instead, apply one cosine multiplier to each group's initial LR:
-            # lr_min is the base LR floor, and a head with base_lr / 64 ends at
-            # lr_min / 64, preserving its LR ratio throughout the schedule.
-            min_ratio = lr_cfg.lr_min / self._engine.optimizer.defaults["lr"]
-
-            def cosine_fn(step: int) -> float:
-                progress = min(step / (scheduler_step - warmup_steps), 1.0)
-                return min_ratio + (1 - min_ratio) * (1 + math.cos(math.pi * progress)) / 2
-
-            scheduler = LambdaLR(self._engine.optimizer, cosine_fn)
-        elif lr_cfg.lr_type == "constant":
-            scheduler = LambdaLR(self._engine.optimizer, lambda x: 1.0)
-        else:
-            raise ValueError(f"Unsupported lr type: {lr_cfg.lr_type}")
-        # SequentialLR initializes only its first (warmup) scheduler, leaving the
-        # main scheduler at step -1. With a zero milestone, its first step only
-        # advances the main scheduler to 0, repeating the peak LR for one update.
-        # Skip the wrapper when there is no warmup to avoid this one-step delay.
-        if warmup_steps == 0:
-            return scheduler
-        lr_scheduler = SequentialLR(
-            optimizer=self._engine.optimizer,
-            schedulers=[warmup_scheduler, scheduler],
-            milestones=[warmup_steps],
-        )
-        return lr_scheduler
+        return build_lr_scheduler(self._engine.optimizer, lr_cfg, scheduler_step)
 
     def _maybe_check_health(self):
         if self._check_health_interval is None:
@@ -1298,10 +1427,11 @@ class Trainer:
 
     def _maybe_save(self, is_snapshot: bool = False) -> bool:
         ckp_interval = self._checkpoint_interval if not is_snapshot else self._snapshot_interval
-        if ckp_interval is None:
+        if not is_snapshot and self.cur_step in self._checkpoint_steps:
+            pass
+        elif ckp_interval is None:
             return False
-
-        if ckp_interval == -1:  # only save at the end of training
+        elif ckp_interval == -1:  # only save at the end of training
             if self._cur_step != self.total_step:
                 return False
         else:
@@ -1327,7 +1457,7 @@ class Trainer:
             self._reduce_number_across_rank(self._local_total_consumed_tokens) + self._init_total_tokens
         )
 
-        if self.cur_step % ckp_interval == 0:
+        if ckp_interval is not None and self.cur_step % ckp_interval == 0:
             DEVICE_MODULE.empty_cache()
 
         # Save model and optimizer
@@ -1351,6 +1481,9 @@ class Trainer:
         if self.rank == 0:
             lr_scheduler_state = self._lr_scheduler.state_dict()
             torch.save(lr_scheduler_state, scheduler_path)
+            recorder = getattr(self, "_metrics_recorder", None)
+            if isinstance(recorder, TrainingMetricsRecorder) and recorder.ngram is not None:
+                recorder.ngram.save_checkpoint(checkpoint_path)
 
         # Save trainer config
         if self._trainer_cfg is not None and self.rank == 0:
@@ -1358,11 +1491,12 @@ class Trainer:
             config_path = checkpoint_path / "trainer_config.json"
             config_bin = checkpoint_path / "trainer_config.bin"
             with config_path.open("w") as config_file:
-                config_file.write(self._trainer_cfg.model_dump_json(indent=2))
+                config_file.write(self._trainer_cfg.model_dump_json(indent=2, serialize_as_any=True))
 
             with config_bin.open("wb") as config_bin_file:
                 pickle.dump(self._trainer_cfg, config_bin_file)
 
+        save_rank_rng_state(checkpoint_path / self._SAVE_RNG_DIR, self.rank)
         dist.barrier()
 
         # Save train state
@@ -1373,6 +1507,7 @@ class Trainer:
                         {
                             "cur_step": self.cur_step,
                             "cur_epoch": self._cur_epoch,
+                            "rng_state_version": 1,
                             "total_consumed_tokens": total_consumed_tokens,
                             "train_time_offset": self._train_time + self._train_time_offset,
                         }
@@ -1430,6 +1565,8 @@ class Trainer:
         barrier_before_hooks: bool,
     ) -> None:
         with self._save_finalize_lock:
+            if self.rank == 0:
+                publish_rng_metadata(checkpoint_path / self._SAVE_RNG_DIR, self._rng_topology(), step)
             # Update meta
             current_exp = self.meta.latest_exp
             ckp_list = current_exp.checkpoint_list if not is_snapshot else current_exp.snap_checkpoint_list
@@ -1471,13 +1608,10 @@ class Trainer:
             )
 
     def _save_dataloader(self, dataloader_path: Path | str):
-        # 只有各 SP 组 leader 持有 DataLoader；这些 leader 仍须完整参与其原 DP 组状态汇总。
-        # follower 跳过数据状态保存，world 保存屏障不变，最终仍由 global rank0 写一个文件。
-        # SP dedup: only SP leaders own a DataLoader and still participate in their original
-        # complete DP group. The other
-        # ranks return early; the collective sequence and the world save barrier are the
-        # original ones, and global rank 0 (a leader) still writes the single state file.
-        if self._dataloader is None:
+        # Native streaming loaders write complete per-rank cursor shards.
+        save_checkpoint = getattr(self._dataloader, "save_checkpoint", None)
+        if callable(save_checkpoint):
+            save_checkpoint(dataloader_path)
             return
         dataloader_state = self._dataloader.get_state_dict()
         if self.rank == 0:
@@ -1523,53 +1657,33 @@ class Trainer:
         """
         return self._meta
 
+    def _rng_topology(self):
+        return {
+            "world_size": self.world_size,
+            "tp_size": self._fsdp_config.tp_size,
+            "sp_size": self._sp_size,
+            "ep_size": self._fsdp_config.ep_size,
+            "hsdp_sharding_size": self._fsdp_config.hsdp_sharding_size,
+            "device_type": DEVICE,
+        }
+
     def _data_iter(self):
-        # 共用一份取数循环：持有 DataLoader 的 rank 执行原 next/跨 epoch 逻辑，follower 等广播。
-        # 控制流伪代码 / Fetch-control pseudocode (not extra work each step):
-        #   leader: seed_draw = will_create_underlying_iterator; batch = original_fetch()
-        #   all ranks: batch, epoch, seed_draw = broadcast_batch(...)
-        #   follower: if seed_draw: draw_one_cpu_int64_and_discard()
-        # seed_draw 只传“是否发生一次抽取”，不传 seed 数值，也不创建 follower worker。
-        # Transmit a draw event, not a seed value; followers do not create data workers.
-        # One fetching loop shared by leaders and followers (R2): ranks owning a DataLoader
-        # run the original next/StopIteration/set_epoch sequence; followers contribute
-        # data=None and receive the leader's complete batch from the per-step broadcast.
-        # XTuner 的 __iter__ 含 yield：iter(loader) 只创建外层生成器，首次 next 才创建底层
-        # PyTorch iterator。因此下面的 seed_draw 判断仍发生在真正创建/抽 seed 之前。
-        # XTuner's __iter__ is a generator: iter(loader) defers the underlying PyTorch
-        # iterator creation until next(), so the seed_draw check below runs before that draw.
-        data_iter = iter(self._dataloader) if self._dataloader is not None else None
-        seed_draw = self._sp_media_dedup and data_iter is not None and self._dataloader.will_consume_base_seed()
+        data_iter = iter(self._dataloader)
+        # Native Dataloader initializes its iterator eagerly, including the Torch
+        # worker base-seed draw. Restore only after that initialization and hooks.
+        if self._pending_rng_state is not None:
+            restore_rng_state(self._pending_rng_state)
+            self._pending_rng_state = None
         while self._cur_step < self.total_step:
-            data = None
-            if data_iter is not None:
-                try:
-                    data = next(data_iter)
-                except StopIteration:
-                    self._cur_epoch += 1
-                    self._dataloader.set_epoch(self._cur_epoch)
-                    seed_draw = self._sp_media_dedup and self._dataloader.will_consume_base_seed()
-                    data_iter = iter(self._dataloader)
-                    data = next(data_iter)
-            if self._sp_media_dedup:
-                # 同步完整 batch、实际 epoch 和 seed_draw 标记；follower 补消耗一次 CPU 随机数，
-                # 维持 BASE 各 rank 创建 iterator 时的 RNG 推进方式，不是重设或广播 seed 数值。
-                # Broadcast the whole batch, the leader's epoch (followers sync it), and
-                # the seed_draw signal — followers mirror the leader's RNG consumption
-                # below, keeping each main-process RNG stream aligned with
-                # the BASE topology where each rank drew its own base_seed.
-                data, self._cur_epoch, seed_draw = broadcast_batch(
-                    data,
-                    self.sp_mesh.get_group(),
-                    epoch=self._cur_epoch,
-                    seed_draw=seed_draw,
-                )
-                if self._dataloader is None and seed_draw:
-                    mirror_base_seed_draw()
+            try:
+                data = next(data_iter)
+            except StopIteration:
+                self._cur_epoch += 1
+                self._dataloader.set_epoch(self._cur_epoch)
+                data_iter = iter(self._dataloader)
+                data = next(data_iter)
+
             yield data
-            # 当前数据路径仅在 iterator 创建事件补抽；普通取下一批不重复补抽。
-            # Mirror iterator creation once; ordinary fetches on this path need no extra draw.
-            seed_draw = False
 
     def _get_checkpoint_path(self, epoch: int, step: int, is_snapshot: bool = False) -> Path:
         prefix = "snapshot-" if is_snapshot else "ckpt-"
@@ -1579,6 +1693,7 @@ class Trainer:
         return self.checkpoint_dir / f"{prefix}step-{step}"
 
     def _set_deterministic(self):
+        configure_inductor_reduction_policy()
         if XTUNER_DETERMINISTIC:
             log_rank0.info("Setting deterministic algorithms")
             set_deterministic()
@@ -1587,6 +1702,21 @@ class Trainer:
         set_random_seed(seed)
 
     def _try_bind_numa(self):
+        if os.getenv("XTUNER_DISABLE_NUMA", "0") == "1":
+            logger.info(f"Rank: {self.rank} skip numa binding because XTUNER_DISABLE_NUMA=1.")
+            return
+        # NPU: per-rank CPU pinning via npu_cpu_binder (8-core NUMA-local slice).
+        # Gated by XTUNER_NPU_CPU_BIND (default on).
+        if str(DEVICE).split(":")[0] == "npu":
+            if os.environ.get("XTUNER_NPU_CPU_BIND", "1") == "1":
+                try:
+                    from xtuner.v1.utils import npu_cpu_binder
+
+                    npu_cpu_binder.run(self.rank)
+                    logger.info(f"Rank: {self.rank} bound to NPU cpu slice via npu_cpu_binder.")
+                except Exception as e:
+                    logger.info(f"Rank: {self.rank} npu_cpu_binder failed: {e}")
+            return
         try_bind_numa(self.rank)
 
     def _init_dist(self, backend: str | None = None):
@@ -1630,11 +1760,14 @@ class Trainer:
 
             begin = cast(int, latest_exp_history.get("end") or latest_exp_history["begin"])
             exp_dir = Path(latest_exp.exp_dir)
-            git_dir = exp_dir / f"git-info-begin-{begin}"
+            # Every resume attempt needs its own provenance, even at the same step.
+            attempt_ids = [uuid4().hex[:12] if self.rank == 0 else ""]
+            dist.broadcast_object_list(attempt_ids, src=0)
+            git_dir = exp_dir / f"git-info-begin-{begin}-{attempt_ids[0]}"
 
             staged_path, unstaged_path = git_dir / "staged.diff", git_dir / "unstaged.diff"
-            if not git_dir.exists() and self.rank == 0:
-                git_dir.mkdir(parents=True, exist_ok=True)
+            if self.rank == 0:
+                git_dir.mkdir(parents=True, exist_ok=False)
                 commit = record_git_info(staged_path, unstaged_path)
                 _commit_tmp = [commit]
             else:
@@ -1698,14 +1831,17 @@ class Trainer:
     @contextmanager
     def _maybe_profiling(self):
         """Check if profiling is enabled and perform profiling if necessary."""
-        with contextlib.ExitStack() as stack:
-            if self._profile_time and self._profile_time_step and self._cur_step in self._profile_time_step:
-                time_dir = self.exp_dir / self._PROFILE_TIME_PATH / f"step-{self._cur_step}"
-                stack.enter_context(profiling_time(time_dir))
+        if self._profile_step is not None and self._cur_step in self._profile_step:
+            with contextlib.ExitStack() as stack:
+                if self._profile_time:
+                    time_dir = self.exp_dir / self._PROFILE_TIME_PATH / f"step-{self._cur_step}"
+                    stack.enter_context(profiling_time(time_dir))
 
-            if self._profile_memory and self._profile_memory_step and self._cur_step in self._profile_memory_step:
-                memory_dir = self.exp_dir / self._PROFILE_MEMORY_PATH / f"step-{self._cur_step}"
-                stack.enter_context(profiling_memory(memory_dir))
+                if self._profile_memory:
+                    memory_dir = self.exp_dir / self._PROFILE_MEMORY_PATH / f"step-{self._cur_step}"
+                    stack.enter_context(profiling_memory(memory_dir))
+                yield
+        else:
             yield
 
     def _compute_performance_metrics(
@@ -1745,7 +1881,7 @@ class Trainer:
         eta_seconds = remaining_tokens / max(tgs, 1)
         eta_hms = str(timedelta(seconds=int(eta_seconds)))
 
-        return PerformanceStatistics(
+        metrics = PerformanceStatistics(
             local_step_consumed_tokens=local_step_consumed_tokens,
             local_step_seqlen_tokens=local_step_seqlen_tokens,
             local_step_consumed_img_tokens=local_step_consumed_img_tokens,
@@ -1758,6 +1894,60 @@ class Trainer:
             eta_hms=eta_hms,
             e2e_train_time=e2e_train_time,
         )
+        if self._mfu_calculator is not None:
+            mfu_metrics = self._mfu_calculator.compute(step_time)
+            metrics["model_flops_per_step"] = mfu_metrics.model_flops_per_step
+            metrics["tflops_per_gpu"] = mfu_metrics.tflops_per_gpu
+            metrics["mfu"] = mfu_metrics.mfu
+        return metrics
+
+    def _build_mfu_calculator(
+        self,
+        model_cfg: XTunerBaseModelConfig,
+        mfu_cfg: MFUConfig | None,
+    ) -> ConceptOlmoMFUCalculator | None:
+        if mfu_cfg is None:
+            return None
+        if not isinstance(model_cfg, ConceptLMV22VQConfig):
+            raise ValueError("MFUConfig currently supports ConceptLMV22VQConfig models only")
+
+        device_name = None
+        if mfu_cfg.peak_tflops_per_gpu is None:
+            if model_cfg.float8_cfg is not None and model_cfg.float8_cfg.enable_float8:
+                raise ValueError(
+                    "Automatic MFU peak detection uses BF16/FP16 throughput; "
+                    "set MFUConfig.peak_tflops_per_gpu for FP8 training"
+                )
+            if self._fsdp_config.param_dtype not in (torch.bfloat16, torch.float16):
+                raise ValueError(
+                    "Automatic MFU peak detection supports BF16/FP16 training; "
+                    f"got {self._fsdp_config.param_dtype}. Set "
+                    "MFUConfig.peak_tflops_per_gpu explicitly"
+                )
+            get_device_name = getattr(DEVICE_MODULE, "get_device_name", None)
+            if get_device_name is None:
+                raise ValueError(
+                    "The current accelerator cannot report its device name; "
+                    "set MFUConfig.peak_tflops_per_gpu explicitly"
+                )
+            device_name = str(get_device_name())
+
+        calculator = ConceptOlmoMFUCalculator(
+            model_config=model_cfg,
+            mfu_config=mfu_cfg,
+            global_batch_size=self.global_batch_size,
+            world_size=self.world_size,
+            device_name=device_name,
+        )
+        device_info = f", device={calculator.device_name!r}" if calculator.device_name else ""
+        log_rank0.info(
+            f"Concept OLMo MFU logging enabled: sequence_length={mfu_cfg.sequence_length}, "
+            f"global_batch_size={self.global_batch_size}, world_size={self.world_size}, "
+            f"model_flops_per_step={calculator.model_flops_per_step / 1e15:.3f} PF, "
+            f"peak_tflops_per_gpu={calculator.peak_tflops_per_gpu:.2f} "
+            f"({calculator.peak_tflops_source}){device_info}"
+        )
+        return calculator
 
     def _log_step(
         self,
@@ -1786,17 +1976,14 @@ class Trainer:
         loss_log_str = ", ".join(loss_log_list)
 
         extra_info = train_step_info.pop("extra_info")  # type: ignore[misc]
-        extra_info_log_list = [f"{k}: {v:.4f}" for k, v in extra_info.get().items()]
+        extra_info_scalars = extra_info.get()
+        extra_info_log_list = [f"{k}: {v:.4f}" for k, v in extra_info_scalars.items()]
         extra_info_str = ", ".join(extra_info_log_list)
 
         data_info_str = ", ".join([f"{k}: {v:.8f}" for k, v in train_step_info.items()])
 
-        mem_stats = cast(dict[str, float], get_device_memory_stats(peak=True, unit="GB"))
-        max_memory_gb = mem_stats.get("torch_max_allocated", 0.0)
-        reserved_memory_gb = mem_stats.get("torch_max_reserved", 0.0)
-        device_mem_scalars = {
-            f"memory/{k}_GB": round(v, 3) for k, v in mem_stats.items() if not k.startswith("torch_")
-        }
+        max_memory = DEVICE_MODULE.max_memory_allocated()  # type: ignore[attr-defined]
+        reserved_memory = DEVICE_MODULE.max_memory_reserved()  # type: ignore[attr-defined]
 
         flattened_internal_metrics = {}
         if internal_metrics:
@@ -1806,6 +1993,14 @@ class Trainer:
             img_tokens_str = f"img_tokens: {training_metrics['local_step_consumed_img_tokens']} "
         else:
             img_tokens_str = ""
+
+        mfu_str = ""
+        if "mfu" in training_metrics:
+            mfu_str = (
+                f"model_flops_per_step: {training_metrics['model_flops_per_step'] / 1e15:.3f} PF "
+                f"tflops_per_gpu: {training_metrics['tflops_per_gpu']:.1f} "
+                f"mfu: {training_metrics['mfu'] * 100:.2f}% "
+            )
 
         self.logger.info(
             f"Epoch {self._cur_epoch} Step {self.cur_step}/{self.total_step} "
@@ -1817,10 +2012,12 @@ class Trainer:
             f"{data_info_str} "
             f"{extra_info_str} "
             f"grad_norm: {grad_norm:.8f} "
-            f"{', '.join(f'{k}: {v:.2f} GB' for k, v in mem_stats.items())} "
+            f"max_memory: {max_memory / (1024**3):.2f} GB "
+            f"reserved_memory: {reserved_memory / (1024**3):.2f} GB "
             f"tgs: {training_metrics['tgs']:.1f} "
             f"seqlen_tgs: {training_metrics['seqlen_tgs']:.1f} "
             f"exp_tgs: {training_metrics['exp_tgs']:.1f} "
+            f"{mfu_str}"
             f"eta: {training_metrics['eta_hms']} "
         )
 
@@ -1838,13 +2035,27 @@ class Trainer:
             "runtime_info/exp_tgs": training_metrics["exp_tgs"],
             "runtime_info/efficient_attn_ratio": train_step_info["efficient_attn_ratio"],
             "runtime_info/img_efficient_attn_ratio": train_step_info["img_efficient_attn_ratio"],
-            "memory/max_memory_GB": round(max_memory_gb, 3),
-            "memory/reserved_memory_GB": round(reserved_memory_gb, 3),
-            **device_mem_scalars,
+            "memory/max_memory_GB": round(max_memory / (1024**3), 3),
+            "memory/reserved_memory_GB": round(reserved_memory / (1024**3), 3),
             "grad_norm": grad_norm,
             **flattened_internal_metrics,
         }
         log_scalars.update({f"loss/{k}": v for k, v in loss_logs_info.items()})
+        log_scalars.update({f"loss/{k}": v for k, v in extra_info_scalars.items()})
+        # Valid-target diagnostics are counts, not losses.
+        if "concept_valid_targets" in extra_info_scalars:
+            log_scalars["runtime_info/concept_valid_targets"] = extra_info_scalars["concept_valid_targets"]
+        if "mfu" in training_metrics:
+            log_scalars.update(
+                {
+                    "runtime_info/model_flops_per_step": training_metrics["model_flops_per_step"],
+                    "runtime_info/tflops_per_gpu": training_metrics["tflops_per_gpu"],
+                    "runtime_info/mfu": training_metrics["mfu"],
+                }
+            )
+        optimizer_metrics = getattr(self, "_optimizer_metrics", None)
+        if optimizer_metrics is not None:
+            log_scalars.update(optimizer_metrics.pop_scalars())
         self._exp_tracker.add_scalars(tag_scalar_dict=log_scalars, global_step=self.cur_step)
 
         DEVICE_MODULE.reset_peak_memory_stats()  # type: ignore[attr-defined]
@@ -2045,7 +2256,7 @@ class Trainer:
 
         if dataloader_cfg.pad_token_id is None:
             dataloader_cfg.pad_token_id = pad_token_id
-        elif dataloader_cfg.pad_token_id != pad_token_id:
+        elif dataloader_cfg.pad_token_id != pad_token_id and not dataloader_cfg.preserve_pad_token_id:
             log_rank0.warning(
                 f"Dataloader pad_token_id {dataloader_cfg.pad_token_id} is different from tokenizer "
                 f"pad_token_id {pad_token_id}. Using tokenizer pad_token_id {pad_token_id}."
@@ -2118,6 +2329,7 @@ class Trainer:
             load_checkpoint_cfg.load_optimizer_args = True
             load_checkpoint_cfg.load_dataset = True
             load_checkpoint_cfg.load_scheduler = True
+            load_checkpoint_cfg.load_rng_state = True
         return load_checkpoint_cfg
 
     def _load_checkpoint(self):
@@ -2142,6 +2354,7 @@ class Trainer:
             weights_dir=weights_path,
             load_states=load_checkpoint_cfg.load_optimizer_states,
             load_args=load_checkpoint_cfg.load_optimizer_args,
+            missing_optimizer_state=load_checkpoint_cfg.missing_optimizer_state,
         )
 
         train_state_path = resume_from / self._SAVE_TRAIN_STATE_PATH
@@ -2151,6 +2364,14 @@ class Trainer:
 
         self._cur_step = train_state["cur_step"]
         self._cur_epoch = train_state["cur_epoch"]
+        if load_checkpoint_cfg.load_rng_state:
+            self._pending_rng_state = load_rank_rng_state(
+                resume_from / self._SAVE_RNG_DIR,
+                self.rank,
+                self._rng_topology(),
+                self._cur_step,
+                required="rng_state_version" in train_state,
+            )
 
         if load_checkpoint_cfg.load_dataset:
             self._train_time_offset = train_state["train_time_offset"]
@@ -2164,22 +2385,21 @@ class Trainer:
             if not scheduler_path.exists():
                 raise FileNotFoundError(f"Scheduler path {scheduler_path} does not exist.")
             lr_scheduler_state = torch.load(scheduler_path, map_location=DEVICE)
-            self._lr_scheduler.load_state_dict(lr_scheduler_state)
+            load_lr_scheduler_state(self._lr_scheduler, lr_scheduler_state)
         else:
             assert self.total_step > self._cur_step
             scheduler_step = self.total_step - self._cur_step
             self._lr_scheduler = self.build_lr_scheduler(self._lr_cfg, scheduler_step)
 
     def _resume_dataloader(self, dataloader_path: Path):
+        load_checkpoint = getattr(self._dataloader, "load_checkpoint", None)
+        if callable(load_checkpoint):
+            load_checkpoint(dataloader_path)
+            return
         if not dataloader_path.exists():
             raise FileNotFoundError(f"Dataloader path {dataloader_path} does not exist.")
-        # follower 无 DataLoader 则跳过；leader 保留原加载两行，包括 map_location=DEVICE。
-        # SP dedup compatibility: followers have no DataLoader and skip the load; leaders
-        # keep the original two lines, including map_location=DEVICE (R3: do not repoint
-        # the data-state device mapping for this feature).
-        if self._dataloader is not None:
-            dataloader_state = torch.load(dataloader_path, map_location=DEVICE)
-            self._dataloader.load_state_dict(dataloader_state)
+        dataloader_state = torch.load(dataloader_path, map_location=DEVICE)
+        self._dataloader.load_state_dict(dataloader_state)
 
     def _setup_hooks(self, hooks_config: HooksConfig) -> HooksConfig:
         for stage in HookStage:
@@ -2189,7 +2409,48 @@ class Trainer:
                     hook.connect_trainer(self)
         return hooks_config
 
+    def _collect_update_garbage(self) -> None:
+        startup_collected = False
+        if not getattr(self, "_compiled_gr_startup_gc_done", False):
+            self._compiled_gr_startup_gc_done = True
+            enabled = self._gr_startup_gc_enabled
+            automatic_gc = gc.isenabled()
+            compiled_gr = False
+            if enabled and not automatic_gc:
+                from xtuner.v1.module.residual.gated_residual import GatedResidualBlock
+
+                compiled_gr = any(
+                    isinstance(module, GatedResidualBlock) and module.compile_route
+                    for module in self._engine.model.modules()
+                )
+            record: dict[str, Any] = {
+                "rank": self.rank,
+                "step": self.cur_step,
+                "enabled": enabled,
+                "automatic_gc": automatic_gc,
+                "compiled_gr": compiled_gr,
+                "collected": False,
+            }
+            if compiled_gr:
+                allocated_before = DEVICE_MODULE.memory_allocated()
+                started = time.perf_counter()
+                collected_objects = gc.collect()
+                elapsed = time.perf_counter() - started
+                record.update(
+                    collected=True,
+                    collected_objects=collected_objects,
+                    seconds=elapsed,
+                    allocated_before_bytes=allocated_before,
+                    allocated_after_bytes=DEVICE_MODULE.memory_allocated(),
+                )
+                startup_collected = True
+            # One record per rank; this collection is outside update timing.
+            logger.info("GR_STARTUP_GC " + json.dumps(record, sort_keys=True))
+        if self.cur_step % 50 == 0 and not startup_collected:
+            gc.collect()
+
     def _setup_env(self):
+        self._gr_startup_gc_enabled = os.getenv("XTUNER_GR_STARTUP_GC", "0") == "1"
         if os.getenv("XTUNER_GC_ENABLE", "0") == "0":
             gc.disable()
         os.environ["TOKENIZERS_PARALLELISM"] = "true"
@@ -2198,6 +2459,7 @@ class Trainer:
         env = {
             "XTUNER_DETERMINISTIC": os.getenv("XTUNER_DETERMINISTIC"),
             "XTUNER_GC_ENABLE": os.getenv("XTUNER_GC_ENABLE"),
+            "XTUNER_GR_STARTUP_GC": os.getenv("XTUNER_GR_STARTUP_GC", "0"),
             "XTUNER_DISABLE_NUMA": os.getenv("XTUNER_DISABLE_NUMA"),
             "XTUNER_FILE_OPEN_CONCURRENCY": os.getenv("XTUNER_FILE_OPEN_CONCURRENCY"),
             "XTUNER_TOKENIZE_CHUNK_SIZE": os.getenv("XTUNER_TOKENIZE_CHUNK_SIZE"),

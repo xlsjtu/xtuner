@@ -1,9 +1,10 @@
+import os
 from functools import partial
 from typing import Callable, Literal, Protocol, TypeAlias, TypedDict, cast
 
 import torch
 import torch.nn as nn
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict
 from torch.autograd.function import Function
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
@@ -36,10 +37,12 @@ from xtuner.v1.module.dispatcher import (
     build_dispatcher,
 )
 from xtuner.v1.module.grouped_linear.moe_group_linear import build_grouped_linear
+from xtuner.v1.module.moe_backend import SonicMoEBackendConfig
+from xtuner.v1.module.residual.gated_residual import GatedResidualBlock, GRConfig, GRContext
 from xtuner.v1.module.rope import RopeScalingConfig
-from xtuner.v1.ops.act_fn import get_act_fn, get_gated_act_fn
-from xtuner.v1.ops.fp32_linear import fp32_linear
+from xtuner.v1.ops.act_fn import get_act_fn, get_mlp_act_fn
 from xtuner.v1.utils import ForwardState
+from xtuner.v1.utils.training_metrics import record
 
 from ..linear import build_linear
 
@@ -90,26 +93,20 @@ class MoEActFnProtocol(Protocol):
 
 class MoEActFnConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    act_type: Literal["clipped_swiglu", "clamped_swiglu", "swiglu"] = "swiglu"
+    act_type: Literal["clipped_swiglu", "swiglu", "situ"] = "swiglu"
 
     clip_alpha: float | None = None
     clip_limit: float | None = None
-
-    @model_validator(mode="after")
-    def _check_clip_limit(self) -> "MoEActFnConfig":
-        # Without it the activation reaches `clamp(max=None)`, whose RuntimeError says nothing
-        # about the misconfiguration; fail where the mistake was made.
-        if self.act_type in ("clipped_swiglu", "clamped_swiglu") and self.clip_limit is None:
-            raise ValueError(f"act_type={self.act_type!r} requires clip_limit")
-        return self
+    situ_beta: float = 1.0
+    situ_linear_beta: float | None = None
 
     def build(self) -> MoEActFnProtocol:
         act_fn = get_act_fn(self.act_type)
 
         if self.act_type == "clipped_swiglu":
             act_fn = partial(act_fn, alpha=self.clip_alpha, limit=self.clip_limit)
-        elif self.act_type == "clamped_swiglu":
-            act_fn = partial(act_fn, limit=self.clip_limit)
+        elif self.act_type == "situ":
+            act_fn = partial(act_fn, beta=self.situ_beta, linear_beta=self.situ_linear_beta)
         return act_fn
 
 
@@ -122,8 +119,9 @@ class MoEMLP(nn.Module):
         moe_intermediate_size: int,
         hidden_act: str,
         mlp_bias: bool = False,
-        swiglu_limit: float | None = None,
         float8_cfg: Float8Config | None = None,
+        situ_beta: float = 1.0,
+        situ_linear_beta: float | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -131,7 +129,7 @@ class MoEMLP(nn.Module):
         self.gate_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.up_proj = build_linear(self.hidden_size, self.intermediate_size, bias=mlp_bias, float8_cfg=float8_cfg)
         self.down_proj = build_linear(self.intermediate_size, self.hidden_size, bias=mlp_bias, float8_cfg=float8_cfg)
-        self.act_fn = get_gated_act_fn(hidden_act, swiglu_limit)
+        self.act_fn = get_mlp_act_fn(hidden_act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.gate_proj(x), self.up_proj(x)))
@@ -147,14 +145,10 @@ class MoEGate(nn.Module):
         router_config: GreedyRouterConfig | NoAuxRouterConfig,
         gate_bias: bool = False,
         router_compute_dtype: Literal["float32", "native"] = "float32",
-        router_projection_block_size: int = 0,
     ):
         super().__init__()
         self.n_routed_experts = n_routed_experts
         self.router_compute_dtype = router_compute_dtype
-        self.router_projection_block_size = router_projection_block_size
-        if router_projection_block_size and router_compute_dtype != "float32":
-            raise ValueError("Fixed router projections require router_compute_dtype='float32'")
 
         self.gating_dim = hidden_size
         self.weight = nn.Parameter(torch.empty((self.n_routed_experts, self.gating_dim)))
@@ -169,7 +163,12 @@ class MoEGate(nn.Module):
             self.bias = nn.Parameter(torch.zeros(self.n_routed_experts))
 
     def forward(
-        self, hidden_states: torch.Tensor, rollout_routed_experts: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        rollout_routed_experts: torch.Tensor | None = None,
+        valid_token_mask: torch.Tensor | None = None,
+        all_tokens_valid: bool = False,
+        compute_expert_counts: bool = True,
     ) -> RouterResults:
         _, _, h = hidden_states.shape
         ### compute gating score
@@ -188,7 +187,15 @@ class MoEGate(nn.Module):
             logits = F.linear(hidden_states, weight, bias)
         else:
             bias = bias.float() if bias is not None else None
-            logits = fp32_linear(hidden_states, weight, bias, block_size=self.router_projection_block_size)
+            logits = F.linear(hidden_states.float(), weight.float(), bias)
+        if getattr(self.router, "quantile_tracker", None) is not None:
+            return self.router(
+                logits,
+                rollout_routed_experts,
+                valid_token_mask=valid_token_mask,
+                all_tokens_valid=all_tokens_valid,
+                compute_expert_counts=compute_expert_counts,
+            )
         return self.router(logits, rollout_routed_experts)
 
         # Debug for aligning with hf implementation.
@@ -199,6 +206,14 @@ class MoEGate(nn.Module):
 
 
 class MoEBlock(nn.Module):
+    def get_muon_expert_counts(self) -> dict[nn.Parameter, int]:
+        """Report actual matrix splits, including heterogeneous local/meta
+        banks."""
+        return {
+            self.fused_w1w3.weight: 2 * self.num_routed_experts,
+            self.fused_w2.weight: self.num_routed_experts,
+        }
+
     def __init__(
         self,
         *,
@@ -211,8 +226,19 @@ class MoEBlock(nn.Module):
         float8_cfg: Float8Config | None = None,
         moe_act_fn_cfg: MoEActFnConfig,
         ep_tp_mesh: DeviceMesh | None = None,
+        expert_backend: Literal["grouped_gemm", "sonicmoe"] = "grouped_gemm",
+        sonicmoe_cfg: SonicMoEBackendConfig | None = None,
     ):
         super().__init__()
+        if expert_backend == "sonicmoe":
+            if ep_mesh is not None and ep_mesh.size() > 1:
+                raise ValueError("The initial SonicMoE integration does not support EP.")
+            if expert_tp_mesh is not None and expert_tp_mesh.size() > 1:
+                raise ValueError("The initial SonicMoE integration does not support ExpertTP.")
+            if float8_cfg is not None:
+                raise ValueError("The initial SonicMoE integration does not support FP8.")
+            if moe_act_fn_cfg.act_type != "swiglu":
+                raise ValueError("The initial SonicMoE integration supports SwiGLU only.")
         self.hidden_size = hidden_size
         self.intermediate_size = moe_intermediate_size
         self.num_routed_experts = n_routed_experts
@@ -243,6 +269,70 @@ class MoEBlock(nn.Module):
             ep_tp_mesh=ep_tp_mesh,
         )
         self.moe_act = moe_act_fn_cfg.build()
+        self.sonicmoe = (sonicmoe_cfg or SonicMoEBackendConfig()).build() if expert_backend == "sonicmoe" else None
+
+    @property
+    def uses_sonicmoe(self) -> bool:
+        """Return whether this expert block uses the SonicMoE backend.
+
+        Returns:
+            bool: Whether SonicMoE is enabled.
+        """
+        return self.sonicmoe is not None
+
+    @staticmethod
+    def _local_parameter(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+    def forward_routed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        router_weights: torch.Tensor | None,
+        *,
+        decoding: bool = False,
+    ) -> torch.Tensor:
+        """Run SonicMoE directly from XTuner's unpermuted router output.
+
+        Args:
+            hidden_states (torch.Tensor): Unpermuted expert input with shape ``[T, H]``.
+            topk_ids (torch.Tensor): Original top-k expert ids with shape ``[T, K]``.
+            topk_weights (torch.Tensor): Original top-k router weights with shape ``[T, K]``.
+            router_weights (torch.Tensor | None): Full router weights with shape ``[T, E]``.
+                Required by token rounding and ignored by general routing.
+            decoding (bool): Whether the call is an inference decode step.
+
+        Returns:
+            torch.Tensor: Combined routed-expert output with shape ``[T, H]``.
+        """
+        if self.sonicmoe is None:
+            raise RuntimeError("forward_routed is only available when expert_backend='sonicmoe'.")
+
+        w1w3 = self._local_parameter(self.fused_w1w3.weight).view(
+            self.num_routed_experts, 2 * self.intermediate_size, self.hidden_size
+        )
+        w2 = self._local_parameter(self.fused_w2.weight).view(
+            self.num_routed_experts, self.hidden_size, self.intermediate_size
+        )
+        w1w3_bias = None
+        w2_bias = None
+        if self.fused_w1w3.moe_bias:
+            w1w3_bias = self._local_parameter(self.fused_w1w3.bias)
+            w2_bias = self._local_parameter(self.fused_w2.bias)
+
+        output, _ = self.sonicmoe(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            router_weights=router_weights,
+            fused_w1w3=w1w3,
+            fused_w2=w2,
+            fused_w1w3_bias=w1w3_bias,
+            fused_w2_bias=w2_bias,
+            training=self.training and not decoding,
+        )
+        return output
 
     def forward(self, x, tokens_per_expert, decoding):
         gate_up_out = self.fused_w1w3(x, tokens_per_expert, decoding)
@@ -264,7 +354,6 @@ class MoEDecoderLayer(nn.Module):
         gate_bias: bool = False,
         moe_bias: bool = False,
         hidden_act: str,
-        swiglu_limit: float | None = None,
         rms_norm_eps: float = 1e-6,
         rms_norm_type: Literal["default", "zero_centered"] = "default",
         num_experts_per_tok: int,
@@ -278,22 +367,36 @@ class MoEDecoderLayer(nn.Module):
         generate_config: GenerateConfig | None = None,
         router_config: GreedyRouterConfig | NoAuxRouterConfig,
         router_compute_dtype: Literal["float32", "native"] = "float32",
-        router_projection_block_size: int = 0,
         moe_act_fn_cfg: MoEActFnConfig,
+        expert_backend: Literal["grouped_gemm", "sonicmoe"] = "grouped_gemm",
+        sonicmoe_cfg: SonicMoEBackendConfig | None = None,
         float8_cfg: Float8Config | None = None,
         layer_idx: int = 0,
         dispatcher: Literal["deepep", "all2all", "agrs"] | None,
         ep_mesh: DeviceMesh | None = None,
         expert_tp_mesh: DeviceMesh | None = None,
         ep_tp_mesh: DeviceMesh | None = None,
+        situ_beta: float = 1.0,
+        situ_linear_beta: float | None = None,
+        routed_expert_hidden_size: int | None = None,
+        latent_moe_use_norm: bool = False,
+        gr_cfg: GRConfig | None = None,
     ):
         super().__init__()
+        if expert_backend == "sonicmoe" and dispatcher is not None:
+            raise ValueError("SonicMoE owns local token dispatch, so dispatcher must be None in the initial version.")
+        if routed_expert_hidden_size is not None and expert_backend == "sonicmoe":
+            raise NotImplementedError("LatentMoE does not support sonicmoe yet")
         self.ep_mesh = ep_mesh
         self.ep_tp_mesh = ep_tp_mesh
         self.hidden_size = hidden_size
         self.n_routed_experts = n_routed_experts
         self.n_shared_experts = n_shared_experts
         self.hidden_factor = hidden_factor
+        self.attn_gr = GatedResidualBlock(hidden_size, gr_cfg) if gr_cfg is not None else None
+        self.mlp_gr = GatedResidualBlock(hidden_size, gr_cfg) if gr_cfg is not None else None
+        self.routed_expert_hidden_size = routed_expert_hidden_size
+        self.latent_moe_use_norm = latent_moe_use_norm
 
         self.self_attn: MultiHeadAttention | MultiLatentAttention | GatedDeltaNet | KimiDeltaAttention = (
             attention_config.build(
@@ -313,17 +416,20 @@ class MoEDecoderLayer(nn.Module):
         self.shared_experts: MoEMLP | None
 
         if n_shared_experts > 0:
-            self.shared_experts = MoEMLP(
+            self.shared_experts = self.build_shared_experts(
                 hidden_size=hidden_size,
                 n_shared_experts=n_shared_experts,
                 moe_intermediate_size=moe_intermediate_size,
                 hidden_act=hidden_act,
                 mlp_bias=mlp_bias,
-                swiglu_limit=swiglu_limit,
                 float8_cfg=float8_cfg,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
             )
             if with_shared_expert_gate:
                 self.shared_expert_gate = build_linear(hidden_size, 1, bias=False)
+            else:
+                self.shared_expert_gate = None
         else:
             self.shared_experts = None
             self.shared_expert_gate = None
@@ -337,9 +443,89 @@ class MoEDecoderLayer(nn.Module):
             router_config=router_config,
             gate_bias=gate_bias,
             router_compute_dtype=router_compute_dtype,
-            router_projection_block_size=router_projection_block_size,
         )
-        self.experts = MoEBlock(
+
+        expert_hidden_size = routed_expert_hidden_size if routed_expert_hidden_size is not None else hidden_size
+        if routed_expert_hidden_size is not None:
+            self.routed_expert_down_proj = build_linear(
+                hidden_size, routed_expert_hidden_size, bias=False, float8_cfg=float8_cfg
+            )
+            self.routed_expert_up_proj = build_linear(
+                routed_expert_hidden_size, hidden_size, bias=False, float8_cfg=float8_cfg
+            )
+            if latent_moe_use_norm:
+                self.routed_expert_norm = RMSNorm(routed_expert_hidden_size, eps=rms_norm_eps)
+
+        self.experts = self.build_experts(
+            hidden_size=expert_hidden_size,
+            moe_intermediate_size=moe_intermediate_size,
+            n_routed_experts=n_routed_experts,
+            moe_bias=moe_bias,
+            ep_mesh=ep_mesh,
+            expert_tp_mesh=expert_tp_mesh,
+            float8_cfg=float8_cfg,
+            moe_act_fn_cfg=moe_act_fn_cfg,
+            ep_tp_mesh=ep_tp_mesh,
+            expert_backend=expert_backend,
+            sonicmoe_cfg=sonicmoe_cfg,
+        )
+        # TODO: (yehaochen) Maybe should be replaced by build_dispatcher
+        process_group = ep_mesh.get_group() if ep_mesh is not None else None
+        tp_group = expert_tp_mesh.get_group() if expert_tp_mesh is not None else None
+        ep_tp_group = ep_tp_mesh._flatten().get_group() if ep_tp_mesh is not None else None
+        self.dispatcher = None
+        if not self.experts.uses_sonicmoe:
+            self.dispatcher = build_dispatcher(
+                dispatcher=dispatcher,
+                n_routed_experts=n_routed_experts,
+                ep_group=process_group,
+                tp_group=tp_group,
+                ep_tp_group=ep_tp_group,
+                training_dtype="fp8" if float8_cfg is not None else "bf16",
+                generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
+            )
+
+    def build_shared_experts(
+        self,
+        *,
+        hidden_size: int,
+        n_shared_experts: int,
+        moe_intermediate_size: int,
+        hidden_act: str,
+        mlp_bias: bool,
+        float8_cfg: Float8Config | None,
+        situ_beta: float = 1.0,
+        situ_linear_beta: float | None = None,
+    ) -> MoEMLP:
+        """Construct shared-expert MLP; subclasses may override."""
+        return MoEMLP(
+            hidden_size=hidden_size,
+            n_shared_experts=n_shared_experts,
+            moe_intermediate_size=moe_intermediate_size,
+            hidden_act=hidden_act,
+            mlp_bias=mlp_bias,
+            float8_cfg=float8_cfg,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
+
+    def build_experts(
+        self,
+        *,
+        hidden_size: int,
+        moe_intermediate_size: int,
+        n_routed_experts: int,
+        moe_bias: bool,
+        ep_mesh: DeviceMesh | None,
+        expert_tp_mesh: DeviceMesh | None,
+        float8_cfg: Float8Config | None,
+        moe_act_fn_cfg: MoEActFnConfig,
+        ep_tp_mesh: DeviceMesh | None,
+        expert_backend: Literal["grouped_gemm", "sonicmoe"],
+        sonicmoe_cfg: SonicMoEBackendConfig | None,
+    ) -> MoEBlock:
+        """Construct routed ``MoEBlock``; subclasses may override."""
+        return MoEBlock(
             hidden_size=hidden_size,
             moe_intermediate_size=moe_intermediate_size,
             n_routed_experts=n_routed_experts,
@@ -349,23 +535,9 @@ class MoEDecoderLayer(nn.Module):
             float8_cfg=float8_cfg,
             moe_act_fn_cfg=moe_act_fn_cfg,
             ep_tp_mesh=ep_tp_mesh,
+            expert_backend=expert_backend,
+            sonicmoe_cfg=sonicmoe_cfg,
         )
-        # TODO: (yehaochen) Maybe should be replaced by build_dispatcher
-        process_group = ep_mesh.get_group() if ep_mesh is not None else None
-        tp_group = expert_tp_mesh.get_group() if expert_tp_mesh is not None else None
-        ep_tp_group = ep_tp_mesh._flatten().get_group() if ep_tp_mesh is not None else None
-        self.dispatcher = build_dispatcher(
-            dispatcher=dispatcher,
-            n_routed_experts=n_routed_experts,
-            ep_group=process_group,
-            tp_group=tp_group,
-            ep_tp_group=ep_tp_group,
-            training_dtype="fp8" if float8_cfg is not None else "bf16",
-            generate_dtype=generate_config.dtype if generate_config is not None else "bf16",
-        )
-        # Set by the owning model for the duration of a train step; receives this rank's grouped-GEMM row count
-        # (routed token copies landing on its local experts) after every dispatch.
-        self.recv_tokens_hook: Callable[[int], None] | None = None
 
     def forward(
         self,
@@ -376,9 +548,9 @@ class MoEDecoderLayer(nn.Module):
     ) -> MoEDecoderLayerOutput | MoEDecoderLayerMicroBatchOutput:
         """Forward pass of the MoE decoder layer.
 
-        Passing lists runs several equal-shaped micro-batches in one layer invocation (domino EP),
-        so that the expert dispatch/combine communication of one micro-batch overlaps the expert
-        compute of another.
+        Passing lists runs several equal-shaped micro-batches in one layer invocation (domino EP).
+        ExpertTP overlaps dispatch/combine communication with expert compute; the local BF16 NaiveDispatcher
+        instead concatenates tokens and invokes routed experts once.
 
         Args:
             hidden_states (torch.Tensor | list[torch.Tensor]): Input hidden states, one tensor per
@@ -457,29 +629,36 @@ class MoEDecoderLayer(nn.Module):
         combined_hidden_states = combined_hidden_states.view(*origin_shape)
         return combined_hidden_states
 
-    def _forward(
+    def _project_to_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Optional LatentMoE down-proj before routed-expert dispatch."""
+        if self.routed_expert_hidden_size is None:
+            return hidden_states
+        return self.routed_expert_down_proj(hidden_states)
+
+    def _project_from_experts(self, combined_hidden_states: torch.Tensor) -> torch.Tensor:
+        """Optional LatentMoE norm + up-proj after routed-expert combine."""
+        if self.routed_expert_hidden_size is None:
+            return combined_hidden_states
+        if self.latent_moe_use_norm:
+            combined_hidden_states = self.routed_expert_norm(combined_hidden_states)
+        return self.routed_expert_up_proj(combined_hidden_states)
+
+    def _dispatch_experts_combine(
         self,
+        *,
         hidden_states: torch.Tensor,
-        seq_ctx: SequenceContext,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_kwargs: dict[str, object] | None = None,
-    ) -> MoEDecoderLayerOutput:
-        residual, hidden_states, router_results, attn_outputs = self._pre_moe_forward(
-            hidden_states=hidden_states,
-            seq_ctx=seq_ctx,
-            position_embeddings=position_embeddings,
-            state=ForwardState.TRAINING,
-            attention_kwargs=attention_kwargs,
-        )
+        router_results: RouterResults,
+    ) -> torch.Tensor:
+        """Routed path: project → dispatch → experts → combine → project back.
 
-        origin_shape = hidden_states.shape
-
-        # reshape hidden_states to (batch_size * seq_len, hidden_size)
-        # ProberList.before_dispatch(
-        #     self.layer_idx, hidden_states, router_results["topk_ids"], router_results["topk_weights"]
-        # )
+        Preserves ``(batch, seq, *)`` layout; last dim may change across the
+        LatentMoE projections.
+        """
+        assert self.dispatcher is not None
+        origin_b, origin_s = hidden_states.shape[:2]
+        expert_in = self._project_to_experts(hidden_states)
         pre_dispatched = self.dispatcher.dispatch_preprocess(
-            hidden_states=hidden_states.view(-1, hidden_states.shape[-1]),
+            hidden_states=expert_in.view(-1, expert_in.shape[-1]),
             topk_ids=router_results["topk_ids"],
             topk_weights=router_results["topk_weights"],
         )
@@ -492,15 +671,6 @@ class MoEDecoderLayer(nn.Module):
             pre_dispatched=pre_dispatched,
             dispatched=dispatched,
         )
-        if self.recv_tokens_hook is not None:
-            self.recv_tokens_hook(post_dispatched["hidden_states"].shape[0])
-        # ProberList.after_dispatch(
-        #     self.layer_idx,
-        #     post_dispatched["hidden_states"],
-        #     post_dispatched["tokens_per_expert"],
-        #     post_dispatched.get("row_ids_map"),  # type: ignore[arg-type]
-        #     dispatched["topk_weights"],
-        # )
         if self.ep_mesh is not None:
             # MoEBlock is fullgraph-compiled and shared by all decoder layers. Only the routed-token
             # dimension varies, so make it dynamic before entering the compile boundary to keep one
@@ -511,12 +681,6 @@ class MoEDecoderLayer(nn.Module):
             post_dispatched["tokens_per_expert"],
             decoding=False,
         )
-        # ProberList.before_combine(
-        #     self.layer_idx,
-        #     experts_out,
-        #     post_dispatched.get("row_ids_map"),  # type: ignore[arg-type]
-        #     dispatched["topk_weights"],
-        # )
         pre_combined = self.dispatcher.combine_preprocess(
             hidden_states=experts_out,
             pre_dispatched=pre_dispatched,
@@ -524,7 +688,6 @@ class MoEDecoderLayer(nn.Module):
             post_dispatched=post_dispatched,
             decoding=False,
         )
-
         combined = self.dispatcher.combine(
             pre_dispatched=pre_dispatched,
             dispatched=dispatched,
@@ -539,13 +702,45 @@ class MoEDecoderLayer(nn.Module):
             pre_combined=pre_combined,
             combined=combined,
         )
-        combined_hidden_states = post_combined["hidden_states"]
-        combined_hidden_states = combined_hidden_states.view(*origin_shape)
+        combined_hidden_states = post_combined["hidden_states"].view(origin_b, origin_s, -1)
+        return self._project_from_experts(combined_hidden_states)
+
+    def _forward(
+        self,
+        hidden_states: torch.Tensor,
+        seq_ctx: SequenceContext,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_kwargs: dict[str, object] | None = None,
+    ) -> MoEDecoderLayerOutput:
+        residual, hidden_states, router_results, attn_outputs, mlp_gr_context = self._pre_moe_forward(
+            hidden_states=hidden_states,
+            seq_ctx=seq_ctx,
+            position_embeddings=position_embeddings,
+            state=ForwardState.TRAINING,
+            return_gr_context=True,
+            attention_kwargs=attention_kwargs,
+        )
+
+        if self.experts.uses_sonicmoe:
+            hidden_states = self._sonicmoe_forward(
+                hidden_states=hidden_states,
+                residual=residual,
+                mlp_gr_context=mlp_gr_context,
+                router_results=router_results,
+            )
+            return self._build_output(
+                hidden_states=hidden_states,
+                router_results=router_results,
+                attn_outputs=attn_outputs,
+            )
+
+        combined_hidden_states = self._dispatch_experts_combine(
+            hidden_states=hidden_states,
+            router_results=router_results,
+        )
 
         # debug for aligning with hf implementation.
         # combined_hidden_states = self._hf_expert_forward_for_debug(hidden_states, router_results, origin_shape)
-
-        # ProberList.after_combine(self.layer_idx, combined_hidden_states)
 
         if self.n_shared_experts > 0:
             shared_experts_out = self._shared_experts_forward(hidden_states=hidden_states)
@@ -555,6 +750,7 @@ class MoEDecoderLayer(nn.Module):
         hidden_states = self._post_moe_forward(
             combined_hidden_states=combined_hidden_states,
             residual=residual,
+            mlp_gr_context=mlp_gr_context,
             shared_experts_out=shared_experts_out,
         )
         return self._build_output(
@@ -585,12 +781,30 @@ class MoEDecoderLayer(nn.Module):
         position_embeddings_list: list[tuple[torch.Tensor, torch.Tensor]],
         attention_kwargs_list: list[dict[str, object]] | None = None,
     ) -> MoEDecoderLayerMicroBatchOutput:
+        if self.experts.uses_sonicmoe:
+            return self._sonicmoe_micro_batch_forward(
+                hidden_states_list=hidden_states_list,
+                seq_ctx_list=seq_ctx_list,
+                position_embeddings_list=position_embeddings_list,
+                attention_kwargs_list=attention_kwargs_list,
+            )
+
+        assert self.dispatcher is not None
+        if self.dispatcher.supports_micro_batch_pack:
+            return self._local_packed_micro_batch_forward(
+                hidden_states_list=hidden_states_list,
+                seq_ctx_list=seq_ctx_list,
+                position_embeddings_list=position_embeddings_list,
+                attention_kwargs_list=attention_kwargs_list,
+            )
+
         origin_shape = hidden_states_list[0].shape
         assert all(hidden_states.shape == origin_shape for hidden_states in hidden_states_list), (
             "All hidden states should have the same shape"
         )
         intra_layer_micro_batch = len(hidden_states_list)
         residual_list: list[torch.Tensor] = []
+        mlp_gr_context_list: list[GRContext | None] = []
         router_results_list: list[RouterResults] = []
         attn_outputs_list: list[AttnOutputs] = []
         if attention_kwargs_list is None:
@@ -613,23 +827,26 @@ class MoEDecoderLayer(nn.Module):
             seq_ctx_list,
             position_embeddings_list,
         ):
-            residual, hidden_states, router_results, attn_outputs = self._pre_moe_forward(
+            residual, hidden_states, router_results, attn_outputs, mlp_gr_context = self._pre_moe_forward(
                 hidden_states=hidden_states,
                 seq_ctx=seq_ctx,
                 position_embeddings=position_embeddings,
                 state=ForwardState.TRAINING,
+                return_gr_context=True,
                 attention_kwargs=attention_kwargs,
             )
             pre_moe_forward_out_list.append(hidden_states)
-            hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+            expert_in = self._project_to_experts(hidden_states)
+            expert_in = expert_in.view(-1, expert_in.shape[-1])
             pre_dispatched = self.dispatcher.dispatch_preprocess(
-                hidden_states=hidden_states,
+                hidden_states=expert_in,
                 topk_ids=router_results["topk_ids"],
                 topk_weights=router_results["topk_weights"],
                 async_op=True,
             )
             pre_dispatched_list.append(pre_dispatched)
             residual_list.append(residual)
+            mlp_gr_context_list.append(mlp_gr_context)
             router_results_list.append(router_results)
             attn_outputs_list.append(attn_outputs)
 
@@ -654,8 +871,6 @@ class MoEDecoderLayer(nn.Module):
                 dispatched=dispatched,
                 async_op=True,
             )
-            if self.recv_tokens_hook is not None:
-                self.recv_tokens_hook(post_dispatched["hidden_states"].shape[0])
             if self.ep_mesh is not None:
                 # Preserve the same dynamic-token compile contract for every in-layer micro-batch.
                 torch._dynamo.mark_dynamic(post_dispatched["hidden_states"], 0)
@@ -715,10 +930,150 @@ class MoEDecoderLayer(nn.Module):
                 combined=combined_list[i],
                 async_op=True,
             )
+            pre_shape = pre_moe_forward_out_list[i].shape
+            combined_hidden_states = post_combined["hidden_states"].view(pre_shape[0], pre_shape[1], -1)
+            combined_hidden_states = self._project_from_experts(combined_hidden_states)
             hidden_states = self._post_moe_forward(
-                # hidden_states=pre_moe_forward_out_list[i],
-                combined_hidden_states=post_combined["hidden_states"].view(*pre_moe_forward_out_list[i].shape),
+                combined_hidden_states=combined_hidden_states,
                 residual=residual_list[i],
+                mlp_gr_context=mlp_gr_context_list[i],
+                shared_experts_out=shared_experts_out_list[i],
+            )
+            hidden_states_out_list.append(hidden_states)
+
+        return self._build_micro_batch_output(
+            hidden_states_list=hidden_states_out_list,
+            router_results_list=router_results_list,
+            attn_outputs_list=attn_outputs_list,
+        )
+
+    def _local_packed_micro_batch_forward(
+        self,
+        hidden_states_list: list[torch.Tensor],
+        seq_ctx_list: list[SequenceContext],
+        position_embeddings_list: list[tuple[torch.Tensor, torch.Tensor]],
+        attention_kwargs_list: list[dict[str, object]] | None = None,
+    ) -> MoEDecoderLayerMicroBatchOutput:
+        """Run routed experts once over the concatenated local micro-batch
+        tokens."""
+        origin_shape = hidden_states_list[0].shape
+        assert all(hidden_states.shape == origin_shape for hidden_states in hidden_states_list), (
+            "All hidden states should have the same shape"
+        )
+        if attention_kwargs_list is None:
+            attention_kwargs_list = [{} for _ in hidden_states_list]
+        assert len(attention_kwargs_list) == len(hidden_states_list)
+
+        residual_list: list[torch.Tensor] = []
+        mlp_gr_context_list: list[GRContext | None] = []
+        router_results_list: list[RouterResults] = []
+        attn_outputs_list: list[AttnOutputs] = []
+        pre_moe_forward_out_list: list[torch.Tensor] = []
+        expert_inputs: list[torch.Tensor] = []
+        topk_ids_list: list[torch.Tensor] = []
+        topk_weights_list: list[torch.Tensor] = []
+
+        for hidden_states, attention_kwargs, seq_ctx, position_embeddings in zip(
+            hidden_states_list,
+            attention_kwargs_list,
+            seq_ctx_list,
+            position_embeddings_list,
+        ):
+            residual, hidden_states, router_results, attn_outputs, mlp_gr_context = self._pre_moe_forward(
+                hidden_states=hidden_states,
+                seq_ctx=seq_ctx,
+                position_embeddings=position_embeddings,
+                state=ForwardState.TRAINING,
+                return_gr_context=True,
+                attention_kwargs=attention_kwargs,
+            )
+            pre_moe_forward_out_list.append(hidden_states)
+            expert_in = self._project_to_experts(hidden_states)
+            expert_inputs.append(expert_in.view(-1, expert_in.shape[-1]))
+            topk_ids_list.append(router_results["topk_ids"].reshape(-1, router_results["topk_ids"].shape[-1]))
+            topk_weights_list.append(
+                router_results["topk_weights"].reshape(-1, router_results["topk_weights"].shape[-1])
+            )
+            residual_list.append(residual)
+            mlp_gr_context_list.append(mlp_gr_context)
+            router_results_list.append(router_results)
+            attn_outputs_list.append(attn_outputs)
+
+        token_counts = [expert_in.shape[0] for expert_in in expert_inputs]
+        expert_in = torch.cat(expert_inputs, dim=0)
+        topk_ids = torch.cat(topk_ids_list, dim=0)
+        topk_weights = torch.cat(topk_weights_list, dim=0)
+        assert topk_ids.shape == topk_weights.shape
+        assert topk_ids.shape[0] == expert_in.shape[0]
+
+        assert self.dispatcher is not None
+        pre_dispatched = self.dispatcher.dispatch_preprocess(
+            hidden_states=expert_in,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            async_op=False,
+        )
+        dispatched = self.dispatcher.dispatch(
+            pre_dispatched=pre_dispatched,
+            topk_weights=topk_weights,
+            async_op=False,
+            decoding=False,
+        )
+        post_dispatched = self.dispatcher.dispatch_postprocess(
+            pre_dispatched=pre_dispatched,
+            dispatched=dispatched,
+            async_op=False,
+        )
+        if self.ep_mesh is not None:
+            torch._dynamo.mark_dynamic(post_dispatched["hidden_states"], 0)
+        experts_out = self.experts(
+            post_dispatched["hidden_states"],
+            post_dispatched["tokens_per_expert"],
+            decoding=False,
+        )
+        pre_combined = self.dispatcher.combine_preprocess(
+            hidden_states=experts_out,
+            pre_dispatched=pre_dispatched,
+            dispatched=dispatched,
+            post_dispatched=post_dispatched,
+            async_op=False,
+            decoding=False,
+        )
+        combined = self.dispatcher.combine(
+            pre_combined=pre_combined,
+            pre_dispatched=pre_dispatched,
+            dispatched=dispatched,
+            post_dispatched=post_dispatched,
+            async_op=False,
+            decoding=False,
+        )
+        post_combined = self.dispatcher.combine_postprocess(
+            pre_dispatched=pre_dispatched,
+            dispatched=dispatched,
+            post_dispatched=post_dispatched,
+            pre_combined=pre_combined,
+            combined=combined,
+            async_op=False,
+        )
+        combined_hidden_states_list = torch.split(post_combined["hidden_states"], token_counts, dim=0)
+
+        shared_experts_out_list: list[torch.Tensor | None]
+        if self.n_shared_experts > 0:
+            shared_experts_out_list = [
+                self._shared_experts_forward(hidden_states=hidden_states) for hidden_states in pre_moe_forward_out_list
+            ]
+        else:
+            shared_experts_out_list = [None] * len(hidden_states_list)
+
+        hidden_states_out_list: list[torch.Tensor] = []
+        for i, combined_hidden_states in enumerate(combined_hidden_states_list):
+            pre_shape = pre_moe_forward_out_list[i].shape
+            combined_hidden_states = combined_hidden_states.view(pre_shape[0], pre_shape[1], -1)
+            combined_hidden_states = self._project_from_experts(combined_hidden_states)
+            hidden_states = self._post_moe_forward(
+                combined_hidden_states=combined_hidden_states,
+                residual=residual_list[i],
+                mlp_gr_context=mlp_gr_context_list[i],
                 shared_experts_out=shared_experts_out_list[i],
             )
             hidden_states_out_list.append(hidden_states)
@@ -745,18 +1100,169 @@ class MoEDecoderLayer(nn.Module):
             "router_topk_ids": [router_results["topk_ids"] for router_results in router_results_list],
         }
 
+    def _sonicmoe_micro_batch_forward(
+        self,
+        hidden_states_list: list[torch.Tensor],
+        seq_ctx_list: list[SequenceContext],
+        position_embeddings_list: list[tuple[torch.Tensor, torch.Tensor]],
+        attention_kwargs_list: list[dict[str, object]] | None = None,
+    ) -> MoEDecoderLayerMicroBatchOutput:
+        """Execute intra-layer micro-batches without the EP dispatcher
+        pipeline."""
+        origin_shape = hidden_states_list[0].shape
+        assert all(hidden_states.shape == origin_shape for hidden_states in hidden_states_list), (
+            "All hidden states should have the same shape"
+        )
+
+        hidden_states_out_list: list[torch.Tensor] = []
+        router_results_list: list[RouterResults] = []
+        attn_outputs_list: list[AttnOutputs] = []
+        residuals: list[torch.Tensor] = []
+        mlp_gr_contexts: list[GRContext | None] = []
+        expert_inputs_list: list[torch.Tensor] = []
+        backend = getattr(self.experts, "sonicmoe", None)
+        merge_experts = (
+            backend is not None
+            and backend.config.merge_micro_batches
+            and backend.config.routing_mode == "general"
+            and len(hidden_states_list) > 1
+            and os.environ.get("XTUNER_ACTIVATION_OFFLOAD", "0") != "1"
+            and not torch.compiler.is_compiling()
+        )
+        if attention_kwargs_list is None:
+            attention_kwargs_list = [{} for _ in hidden_states_list]
+        assert len(attention_kwargs_list) == len(hidden_states_list)
+        for hidden_states, attention_kwargs, seq_ctx, position_embeddings in zip(
+            hidden_states_list,
+            attention_kwargs_list,
+            seq_ctx_list,
+            position_embeddings_list,
+        ):
+            residual, expert_inputs, router_results, attn_outputs, mlp_gr_context = self._pre_moe_forward(
+                hidden_states=hidden_states,
+                seq_ctx=seq_ctx,
+                position_embeddings=position_embeddings,
+                state=ForwardState.TRAINING,
+                return_gr_context=True,
+                attention_kwargs=attention_kwargs,
+            )
+            if merge_experts:
+                residuals.append(residual)
+                mlp_gr_contexts.append(mlp_gr_context)
+                expert_inputs_list.append(expert_inputs)
+            else:
+                output = self._sonicmoe_forward(
+                    hidden_states=expert_inputs,
+                    residual=residual,
+                    mlp_gr_context=mlp_gr_context,
+                    router_results=router_results,
+                )
+                hidden_states_out_list.append(output)
+            router_results_list.append(router_results)
+            attn_outputs_list.append(attn_outputs)
+
+        if merge_experts and self.mlp_gr is not None:
+            inputs = torch.cat([value.flatten(0, 1) for value in expert_inputs_list]).unsqueeze(0)
+            token_counts = [value.shape[0] * value.shape[1] for value in expert_inputs_list]
+            # Keep token-resolution residual streams in place. Only the expert delta was packed.
+            topk_ids = torch.cat([result["topk_ids"] for result in router_results_list])
+            topk_weights = torch.cat([result["topk_weights"] for result in router_results_list])
+            combined = _sonicmoe_routed_output(self.experts, inputs, topk_ids, topk_weights, None)
+            shared = self._shared_experts_forward(inputs) if self.n_shared_experts > 0 else None
+            shared_parts = shared.split(token_counts, dim=1) if shared is not None else [None] * len(residuals)
+            hidden_states_out_list = [
+                self._post_moe_forward(
+                    part.reshape_as(original),
+                    residual,
+                    shared_part.reshape_as(original) if shared_part is not None else None,
+                    mlp_gr_context=context,
+                )
+                for residual, part, original, shared_part, context in zip(
+                    residuals,
+                    combined.split(token_counts, dim=1),
+                    expert_inputs_list,
+                    shared_parts,
+                    mlp_gr_contexts,
+                    strict=True,
+                )
+            ]
+        elif merge_experts:
+            # Attention and routing retain each original context; only token-local
+            # expert/shared-expert computation sees the concatenated tokens.
+            merged_context = None
+            if self.mlp_gr is not None:
+                # Context token order must match the concatenated expert inputs.
+                merged_context = GRContext()
+                for field in ("flat", "scales"):
+                    values = [getattr(context, field) for context in mlp_gr_contexts]
+                    if values[0] is not None:
+                        setattr(
+                            merged_context, field, torch.cat([value.flatten(0, 1) for value in values]).unsqueeze(0)
+                        )
+            merged = self._sonicmoe_forward(
+                hidden_states=torch.cat([value.flatten(0, 1) for value in expert_inputs_list]).unsqueeze(0),
+                residual=torch.cat([value.flatten(0, 1) for value in residuals]).unsqueeze(0),
+                router_results=router_results_list,
+                mlp_gr_context=merged_context,
+            )
+            token_counts = [value.shape[0] * value.shape[1] for value in hidden_states_list]
+            hidden_states_out_list = [
+                part.view_as(original)
+                for part, original in zip(merged.split(token_counts, dim=1), hidden_states_list, strict=True)
+            ]
+
+        return self._build_micro_batch_output(
+            hidden_states_list=hidden_states_out_list,
+            router_results_list=router_results_list,
+            attn_outputs_list=attn_outputs_list,
+        )
+
+    def _sonicmoe_forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        router_results: RouterResults | list[RouterResults],
+        mlp_gr_context: GRContext | None = None,
+    ) -> torch.Tensor:
+        if isinstance(router_results, list):
+            topk_ids = torch.cat([result["topk_ids"] for result in router_results])
+            topk_weights = torch.cat([result["topk_weights"] for result in router_results])
+            router_weights = None
+        else:
+            topk_ids = router_results["topk_ids"]
+            topk_weights = router_results["topk_weights"]
+            router_weights = router_results["router_weights"]
+        combined_hidden_states = _sonicmoe_routed_output(
+            self.experts, hidden_states, topk_ids, topk_weights, router_weights
+        )
+        shared_experts_out = (
+            self._shared_experts_forward(hidden_states=hidden_states) if self.n_shared_experts > 0 else None
+        )
+        return self._post_moe_forward(
+            combined_hidden_states=combined_hidden_states,
+            residual=residual,
+            mlp_gr_context=mlp_gr_context,
+            shared_experts_out=shared_experts_out,
+        )
+
     def _pre_moe_forward(
         self,
         hidden_states: torch.Tensor,
         seq_ctx: SequenceContext,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         state: ForwardState,
+        *,
+        return_gr_context: bool = False,
         past_key_values: list[list[torch.Tensor]] | None = None,
         attention_kwargs: dict[str, object] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, RouterResults, AttnOutputs]:
+    ) -> tuple[torch.Tensor, torch.Tensor, RouterResults, AttnOutputs, GRContext | None]:
         # NOTE: In order to allow `torch.compile` to compile the ops before and after attention as much as possible,
         # attention, post-layernorm and gate are implemented in one function
         residual = hidden_states
+        if self.attn_gr is not None:
+            if state != ForwardState.TRAINING:
+                raise NotImplementedError("GR cache-based inference is not implemented")
+            hidden_states, attn_gr_context = self.attn_gr.read(residual)
         hidden_states = self.input_layernorm(hidden_states)
 
         # Self Attention
@@ -787,10 +1293,16 @@ class MoEDecoderLayer(nn.Module):
                 seq_ctx=seq_ctx,
                 past_key_values=past_key_values,
             )
-        hidden_states = residual + hidden_states
+        if self.attn_gr is not None:
+            hidden_states = self.attn_gr.write(residual, hidden_states, attn_gr_context)
+        else:
+            hidden_states = residual + hidden_states
 
         # Fully Connected
         residual = hidden_states
+        mlp_gr_context = None
+        if self.mlp_gr is not None:
+            hidden_states, mlp_gr_context = self.mlp_gr.read(residual)
         hidden_states = self.post_attention_layernorm(hidden_states)
 
         if seq_ctx.rollout_routed_experts is not None and self.layer_idx < seq_ctx.rollout_routed_experts.shape[1]:
@@ -804,8 +1316,24 @@ class MoEDecoderLayer(nn.Module):
             )
         else:
             rollout_routed_experts = None
-        router_results: RouterResults = self.gate(hidden_states, rollout_routed_experts)
-        return residual, hidden_states, router_results, attn_outputs
+        from xtuner.v1.utils.training_metrics import active_moe_stability
+
+        stability = active_moe_stability()
+        if (
+            return_gr_context
+            or stability is not None
+            or getattr(self.gate.router, "quantile_tracker", None) is not None
+        ):
+            router_results = _route_tokens(self, hidden_states, rollout_routed_experts, seq_ctx)
+            if stability is not None:
+                stability.observe_router(
+                    self.layer_idx, hidden_states, router_results, self.experts, seq_ctx.num_padding
+                )
+            if return_gr_context:
+                return residual, hidden_states, router_results, attn_outputs, mlp_gr_context
+        else:
+            router_results = self.gate(hidden_states, rollout_routed_experts)
+        return residual, hidden_states, router_results, attn_outputs, mlp_gr_context
 
     def _shared_experts_forward(
         self,
@@ -827,10 +1355,16 @@ class MoEDecoderLayer(nn.Module):
         combined_hidden_states: torch.Tensor,
         residual: torch.Tensor,
         shared_experts_out: torch.Tensor | None,
+        mlp_gr_context: GRContext | None = None,
     ) -> torch.Tensor:
+        record(self, "activation/routed_experts", combined_hidden_states)
         if self.n_shared_experts > 0:
             shared_experts_out = cast(torch.Tensor, shared_experts_out)
+            record(self, "activation/shared_experts", shared_experts_out)
             combined_hidden_states = combined_hidden_states + shared_experts_out
+        record(self, "activation/moe_output", combined_hidden_states)
+        if self.mlp_gr is not None:
+            return self.mlp_gr.write(residual, combined_hidden_states * self.hidden_factor, mlp_gr_context)
         return combined_hidden_states * self.hidden_factor + residual
 
     def build_kv_cache(
@@ -870,3 +1404,36 @@ class _BackwardSync(Function):
 
 
 backward_sync = _BackwardSync.apply
+
+
+def _sonicmoe_routed_output(
+    experts: MoEBlock,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    router_weights: torch.Tensor | None,
+) -> torch.Tensor:
+    return experts.forward_routed(
+        hidden_states.view(-1, hidden_states.shape[-1]),
+        topk_ids,
+        topk_weights,
+        router_weights,
+    ).view_as(hidden_states)
+
+
+def _route_tokens(
+    self, hidden_states: torch.Tensor, rollout_routed_experts: torch.Tensor | None, seq_ctx: SequenceContext
+) -> RouterResults:
+    if getattr(self.gate.router, "quantile_tracker", None) is not None:
+        router_results: RouterResults = self.gate(
+            hidden_states,
+            rollout_routed_experts,
+            valid_token_mask=(
+                seq_ctx.mask if seq_ctx.router_valid_token_mask is None else seq_ctx.router_valid_token_mask
+            ),
+            all_tokens_valid=seq_ctx.router_valid_token_mask is None and seq_ctx.num_padding == 0,
+            compute_expert_counts=not self.experts.uses_sonicmoe,
+        )
+    else:
+        router_results = self.gate(hidden_states, rollout_routed_experts)
+    return router_results

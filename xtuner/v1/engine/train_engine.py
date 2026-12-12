@@ -8,8 +8,9 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, cast
+from typing import Any, List, Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -39,9 +40,12 @@ from xtuner.v1.model.base import (
     ModelOutputs,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.optim.optimizer import Optimizer
+from xtuner.v1.optim.muon import Muon
 from xtuner.v1.patch import InterleavedShardLoadPlanner, InterleavedShardSavePlanner
-from xtuner.v1.patch.xtuner_storage import XtunerCacheWriter, _get_async_dcp_save_timeout
+from xtuner.v1.patch.xtuner_storage import (
+    XtunerCacheWriter,
+    _get_async_dcp_save_timeout,
+)
 from xtuner.v1.profiler.prober import ProberList
 from xtuner.v1.utils import (
     get_device,
@@ -51,7 +55,10 @@ from xtuner.v1.utils import (
     profile_time_and_memory,
 )
 from xtuner.v1.utils.activation_offload import OffloadManager
-from xtuner.v1.utils.grad_norm import cal_grad_norm
+from xtuner.v1.utils.dtensor import group_tensors_by_device_mesh_and_placements
+from xtuner.v1.utils.gated_norm_checkpoint import check_gated_norm_metadata, write_gated_norm_metadata
+from xtuner.v1.utils.grad_norm import cal_grad_norm, cal_grad_norm_from_groups
+from xtuner.v1.utils.training_metrics import capture_gradients
 
 
 class TrainStepInfo(DataBatchInfo, BatchForwardInfo):
@@ -142,7 +149,7 @@ class HFCheckpointLoader:
 
 class TrainEngine:
     model: BaseModel
-    optimizer: Optimizer
+    optimizer: torch.optim.Optimizer
     scheduler: torch.optim.lr_scheduler.LRScheduler
 
     def __init__(
@@ -157,6 +164,16 @@ class TrainEngine:
         self.fsdp_cfg = fsdp_cfg
         self.model = self.build_model()
         self.optimizer = self.build_optimizer(optim_cfg)
+        from xtuner.v1.module.longcat_ngram.optim import configure_ngram_optimizer
+
+        configure_ngram_optimizer(self.model, self.optimizer)
+        self._validate_fused_grad_clip_optimizer()
+        self._defer_grad_clip_to_optimizer = False
+        self._optimizer_grad_scale: torch.Tensor | None = None
+        self._trainable_params = tuple(param for _, param in self.model.trainable_parameters())
+        self._grad_norm_param_groups = group_tensors_by_device_mesh_and_placements(
+            cast(List[DTensor], list(self._trainable_params))
+        )
         self.intra_layer_micro_batch = intra_layer_micro_batch
         self._count = 0
         self.has_freeze_params = self.__has_freeze_params()
@@ -177,12 +194,29 @@ class TrainEngine:
 
         model = model.fully_shard(self.fsdp_cfg)
 
+        if os.environ.get("XTUNER_FSDP_UNSHARD_ASYNC_OP", "0") == "1":
+            model._set_unshard_async_op(True)  # type: ignore[attr-defined]
+            log_rank0.info("[FSDP] unshard_async_op=True (all-gather on compute stream)")
+
         if dist.get_rank() == 0:
             log_rank0.info(model)
         return model
 
-    def build_optimizer(self, optim_cfg: OptimConfig) -> Optimizer:
+    def build_optimizer(self, optim_cfg: OptimConfig) -> torch.optim.Optimizer:
         return optim_cfg.build(self.model)
+
+    def _validate_fused_grad_clip_optimizer(self) -> None:
+        if not self.optim_cfg.fused_grad_clip:
+            return
+        if not getattr(self.optimizer, "_step_supports_amp_scaling", False):
+            raise ValueError("fused_grad_clip requires an optimizer with fused AMP-scaling support")
+        # Optimizer.load_state_dict() restores parameter-group arguments from
+        # the checkpoint. A fused AdamW instance keeps its AMP-scaling support
+        # flag even if a checkpoint silently changes ``fused`` to False, in
+        # which case the deferred clipping path would fail only at step().
+        fused_values = [group["fused"] for group in self.optimizer.param_groups if "fused" in group]
+        if fused_values and not all(fused is True for fused in fused_values):
+            raise ValueError("fused_grad_clip requires fused=True for every optimizer parameter group")
 
     @property
     def data_replicate_size(self) -> int:
@@ -212,24 +246,35 @@ class TrainEngine:
         )
         iters_per_step = self.grad_accumulation_steps(len(data_batches))
 
+        fsdp_accumulation_no_sync = self.fsdp_cfg.gradient_accumulation_no_sync and iters_per_step > 1
         if self._count == 0:
             log_rank0.info(f"grad_accumulation_steps: {iters_per_step}")
+            log_rank0.info(f"FSDP2 gradient accumulation no_sync: {fsdp_accumulation_no_sync}")
             self._count += 1
 
         micro_batch_iter = 0
         micro_batch_results = []
 
         data_batch_info = self.model.pre_micro_batch_forward(data_batches)
-        total_loss = torch.tensor(0.0, device=DEVICE)
+        total_loss = torch.zeros((), device=DEVICE)
 
-        # Saved-tensor offload is scoped to one complete optimizer step. All
-        # microbatch backwards are done inside this scope, so no saved
-        # activation is needed afterwards; the scope exit is also the only
-        # point where it is safe to wait for the offload copy streams before
-        # dropping their references. `finally` guarantees the release even
-        # when backward raises (OOM retry, NaN abort, ...).
         try:
+            if fsdp_accumulation_no_sync:
+                model = cast(Any, self.model)
+                model.set_requires_gradient_sync(False)
+                model.set_reshard_after_backward(False)
+
             for i in range(0, len(data_batches), intra_layer_micro_batch):
+                is_last_micro_batch = micro_batch_iter == iters_per_step - 1
+                if fsdp_accumulation_no_sync and is_last_micro_batch:
+                    # FSDP2's no_sync equivalent. Non-final micro-batches keep
+                    # full parameters and accumulate full gradients locally;
+                    # the final backward performs the only gradient reduction
+                    # and reshards parameters for the optimizer step.
+                    model = cast(Any, self.model)
+                    model.set_requires_gradient_sync(True)
+                    model.set_reshard_after_backward(True)
+
                 ProberList.set_micro_batch_iter(micro_batch_iter)
                 micro_batch_iter += 1
                 data_batch = data_batches[i : i + intra_layer_micro_batch]
@@ -260,10 +305,22 @@ class TrainEngine:
                 total_loss += loss
                 # call dump_forward_records after backward to record the recomputed activations
                 ProberList.after_micro_iter_forward()
-
-            batch_forward_info = self.model.post_micro_batch_forward(micro_batch_results)
         finally:
+            if fsdp_accumulation_no_sync:
+                # Keep the model reusable if forward/backward raises before the
+                # final micro-batch restores the normal FSDP2 state.
+                model = cast(Any, self.model)
+                model.set_requires_gradient_sync(True)
+                model.set_reshard_after_backward(True)
+            # Saved-tensor offload is scoped to one complete optimizer step. All
+            # microbatch backwards are done inside this scope, so no saved
+            # activation is needed afterwards; the scope exit is also the only
+            # point where it is safe to wait for the offload copy streams before
+            # dropping their references. `finally` guarantees the release even
+            # when backward raises (OOM retry, NaN abort, ...).
             OffloadManager().clear_step()
+
+        batch_forward_info = self.model.post_micro_batch_forward(micro_batch_results)
         return TrainStepInfo(total_loss=total_loss.item(), **data_batch_info, **batch_forward_info)
 
     def from_hf(self, hf_path: str | Path, strict: bool = False):
@@ -275,28 +332,100 @@ class TrainEngine:
     @_no_grad
     def clip_grad_norm(self, do_clip: bool = True, dtype=torch.float32):
         ProberList.before_clip_grad_norm(self.model)
+        self._defer_grad_clip_to_optimizer = False
+        self._optimizer_grad_scale = None
         self.model.scale_and_reduce_grad()
+        capture_gradients(self.model)
 
+        # BaseModel provides a model-aware norm implementation.  Keep that
+        # path so main's optimizer-group clipping policy (for example, Muon
+        # groups with ``clip_grad=False``) remains intact.  The fallback is
+        # useful for lightweight test models and custom wrappers that expose
+        # only ``trainable_parameters``.
         trainable_params = [p for _, p in self.model.trainable_parameters()]
         all_grads = [p.grad for p in trainable_params if p.grad is not None]
-        total_grad_norm, grouped_all_grads = self.model.cal_grad_norm(all_grads, dtype=dtype)
+        model_cal_grad_norm = getattr(self.model, "cal_grad_norm", None)
+        if callable(model_cal_grad_norm):
+            total_grad_norm, grouped_all_grads = model_cal_grad_norm(all_grads, dtype=dtype)
+            clip_grads = all_grads
+            clip_all_grads = True
+            if do_clip:
+                clip_param_ids = {
+                    id(p)
+                    for group in self.optimizer.param_groups
+                    if group.get("clip_grad", True)
+                    for p in group["params"]
+                }
+                clip_grads = [
+                    cast(DTensor, p.grad) for p in trainable_params if id(p) in clip_param_ids and p.grad is not None
+                ]
+                clip_all_grads = len(clip_param_ids) == len(trainable_params) and clip_param_ids == {
+                    id(p) for p in trainable_params
+                }
+        else:
+            grouped_all_grads = {
+                key: [cast(DTensor, param.grad) for param in params if param.grad is not None]
+                for key, params in getattr(
+                    self,
+                    "_grad_norm_param_groups",
+                    group_tensors_by_device_mesh_and_placements(cast(List[DTensor], trainable_params)),
+                ).items()
+            }
+            grouped_all_grads = {key: grads for key, grads in grouped_all_grads.items() if grads}
+            total_grad_norm, grouped_all_grads = cal_grad_norm_from_groups(grouped_all_grads, dtype=dtype)
+            clip_grads = all_grads
+            clip_all_grads = True
 
         if do_clip:
-            clip_param_ids = {
-                id(p) for group in self.optimizer.param_groups if group.get("clip_grad", True) for p in group["params"]
+            separate_table_ids = {
+                id(parameter)
+                for group in self.optimizer.param_groups
+                if group.get("longcat_table") and group.get("longcat_clip_mode") == "separate"
+                for parameter in group["params"]
             }
-            clip_grads = [
-                cast(DTensor, p.grad) for p in trainable_params if id(p) in clip_param_ids and p.grad is not None
-            ]
-            clip_all_grads = len(clip_param_ids) == len(trainable_params) and clip_param_ids == {
-                id(p) for p in trainable_params
-            }
-            self._clip_gradients(
-                clip_grads,
-                max_norm=self.optim_cfg.max_grad_norm,
-                dtype=dtype,
-                precomputed_grad_info=(total_grad_norm, grouped_all_grads) if clip_all_grads else None,
-            )
+            if separate_table_ids:
+                selected_ids = {id(grad) for grad in clip_grads}
+                table_grads = [p.grad for p in trainable_params if id(p) in separate_table_ids and p.grad is not None]
+                other_grads = [
+                    p.grad
+                    for p in trainable_params
+                    if id(p) not in separate_table_ids and p.grad is not None and id(p.grad) in selected_ids
+                ]
+                for partition in (other_grads, table_grads):
+                    if partition:
+                        self._clip_gradients(partition, max_norm=self.optim_cfg.max_grad_norm, dtype=dtype)
+                ProberList.after_clip_grad_norm(self.model, total_grad_norm)
+                return total_grad_norm
+            clip_coef = self.optim_cfg.max_grad_norm / (total_grad_norm + 1e-6)
+            clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
+            # Fused AdamW can apply the reciprocal coefficient inside its
+            # kernel. Defer only when every trainable parameter is covered by
+            # the clipping policy; mixed policies must use eager clipping.
+            if self.optim_cfg.fused_grad_clip and clip_all_grads and not ProberList.prober_list:
+                self._defer_grad_clip_to_optimizer = True
+                finite = torch.isfinite(total_grad_norm)
+                self._optimizer_grad_scale = torch.where(
+                    finite,
+                    clip_coef_clamped.reciprocal(),
+                    torch.ones_like(clip_coef_clamped),
+                )
+            elif not callable(model_cal_grad_norm):
+                for grads in grouped_all_grads.values():
+                    local_grads = [grad.to_local() for grad in grads]
+                    device = local_grads[0].device
+                    device_clip_coef = clip_coef_clamped.to(device)
+                    if _device_has_foreach_support(device):
+                        torch._foreach_mul_(local_grads, device_clip_coef)
+                    else:
+                        for grad in local_grads:
+                            grad.mul_(device_clip_coef)
+            else:
+                self._clip_gradients(
+                    clip_grads,
+                    max_norm=self.optim_cfg.max_grad_norm,
+                    dtype=dtype,
+                    precomputed_grad_info=(total_grad_norm, grouped_all_grads) if clip_all_grads else None,
+                )
         ProberList.after_clip_grad_norm(self.model, total_grad_norm)
         return total_grad_norm
 
@@ -324,20 +453,28 @@ class TrainEngine:
                 for grad in device_grads:
                     grad.mul_(device_clip_coef)
 
-    def step_optimizer(self, grad_norm) -> bool:
-        """Step the optimizer to update the model parameters.
+    def step_optimizer(self, grad_norm):
+        """Step the optimizer to update the model parameters."""
+        if self._defer_grad_clip_to_optimizer:
+            assert self._optimizer_grad_scale is not None
+            found_inf = ~torch.isfinite(grad_norm)
+            if self.optim_cfg.skip_grad_norm_threshold is not None:
+                found_inf.logical_or_(grad_norm > self.optim_cfg.skip_grad_norm_threshold)
+            self.optimizer.grad_scale = self._optimizer_grad_scale  # type: ignore[attr-defined]
+            self.optimizer.found_inf = found_inf.to(dtype=torch.float32)  # type: ignore[attr-defined]
+            try:
+                self.optimizer.step()
+            finally:
+                del self.optimizer.grad_scale  # type: ignore[attr-defined]
+                del self.optimizer.found_inf  # type: ignore[attr-defined]
+                self._defer_grad_clip_to_optimizer = False
+                self._optimizer_grad_scale = None
+            self.optimizer.zero_grad()
+            return grad_norm
 
-        Args:
-            grad_norm (torch.Tensor): Clipped gradient norm of the step.
-
-        Returns:
-            bool: Whether the optimizer update was actually applied.
-        """
-        applied = True
         if torch.isnan(grad_norm) or torch.isinf(grad_norm):
             log_rank0.warning(f"Gradient norm {grad_norm} is invalid, skipping optimizer step.")
             self.optimizer.zero_grad()
-            applied = False
         elif (
             self.optim_cfg.skip_grad_norm_threshold is not None and grad_norm > self.optim_cfg.skip_grad_norm_threshold
         ):
@@ -345,11 +482,10 @@ class TrainEngine:
                 f"Gradient norm {grad_norm} exceeds the threshold {self.optim_cfg.skip_grad_norm_threshold}, skipping optimizer step."
             )
             self.optimizer.zero_grad()
-            applied = False
         else:
             self.optimizer.step()
             self.optimizer.zero_grad()
-        return applied
+        return grad_norm
 
     # TODO: Should be removed
     @staticmethod
@@ -360,11 +496,11 @@ class TrainEngine:
             name = name.replace("_orig_mod.", "")
         return name
 
-    def save_hf(self, hf_dir: Path | str, save_dtype: torch.dtype = torch.bfloat16):
+    def save_hf(self, hf_dir: str, save_dtype: torch.dtype = torch.bfloat16):
         """Save the hf model to the given directory.
 
         Args:
-            hf_dir (Path | str): The directory to save the model.
+            hf_dir (str): The directory to save the model.
             save_dtype (torch.dtype): The dtype to save the model parameters, bfloat16 or float8.
         """
         self.model.save_hf(hf_dir=hf_dir, save_dtype=save_dtype)
@@ -379,6 +515,26 @@ class TrainEngine:
                 hf_dir=hf_dir,
                 save_dtype=save_dtype,
             )
+
+    def _initialize_missing_adamw_state(self) -> None:
+        if not isinstance(self.optimizer, torch.optim.AdamW):
+            return
+        scalar_dtype = torch.float32 if torch.get_default_dtype() != torch.float64 else torch.float64
+        for group in self.optimizer.param_groups:
+            step_dtype = torch.float32 if group["fused"] else scalar_dtype
+            for param in group["params"]:
+                if not param.requires_grad or param in self.optimizer.state:
+                    continue
+                state = self.optimizer.state[param]
+                state["step"] = (
+                    torch.zeros((), dtype=step_dtype, device=param.device)
+                    if group["capturable"] or group["fused"]
+                    else torch.tensor(0.0, dtype=step_dtype)
+                )
+                state["exp_avg"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                state["exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
+                if group["amsgrad"]:
+                    state["max_exp_avg_sq"] = torch.zeros_like(param, memory_format=torch.preserve_format)
 
     def _get_dcp_state_dict(
         self,
@@ -396,6 +552,9 @@ class TrainEngine:
             state_dict["model"] = get_model_state_dict(self.model, options=options)
 
         if save_optimizer:
+            self._initialize_missing_adamw_state()
+            if isinstance(self.optimizer, Muon):
+                self.optimizer.initialize_state_for_checkpoint()
             with profile_time_and_memory("[DCP Collect Optimizer State Dict]"):
                 state_dict["optimizer"] = get_optimizer_state_dict(self.model, self.optimizer, options=options)
 
@@ -411,6 +570,7 @@ class TrainEngine:
 
         state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=save_optimizer)
 
+        write_gated_norm_metadata(self.model, weights_dir)
         with profile_time_and_memory(f"[DCP save for {weights_dir}]"):
             dcp.save(
                 state_dict,
@@ -443,6 +603,7 @@ class TrainEngine:
             if incomplete_dir.exists():
                 shutil.rmtree(incomplete_dir)
             incomplete_dir.mkdir(parents=True, exist_ok=True)
+        write_gated_norm_metadata(self.model, incomplete_dir)
 
         # XtunerCacheWriter.stage() creates its staging cache directly in POSIX
         # shared memory (/dev/shm). PyTorch's ForkingPickler detects
@@ -542,12 +703,24 @@ class TrainEngine:
         weights_dir: Path,
         load_states: bool = True,
         load_args: bool = True,
+        missing_optimizer_state: Literal["error", "initialize_missing"] = "error",
     ) -> None:
         """Load a DCP checkpoint saved in the merged weights format.
 
         If the checkpoint does not contain optimizer states, only model weights will be loaded regardless of
         load_states/load_args settings.
+
+        ``missing_optimizer_state="initialize_missing"`` is an explicit compatibility option for
+        legacy Muon/ConceptMuon checkpoints that omitted a parameter's entire lazy history. Only
+        missing history is initialized to fresh zeros; partial history, layout metadata, model weights
+        and optimizer groups remain strict. Existing live history is replaced only for these
+        explicitly eligible missing parameters.
         """
+        check_gated_norm_metadata(self.model, weights_dir)
+        if missing_optimizer_state not in ("error", "initialize_missing"):
+            raise ValueError(f"Unknown missing optimizer state policy: {missing_optimizer_state!r}")
+        if missing_optimizer_state == "initialize_missing" and not isinstance(self.optimizer, Muon):
+            raise ValueError("initialize_missing only supports legacy Muon/ConceptMuon optimizer history")
         # Float8Handler.__init__ calls torch.serialization.add_safe_globals for
         # WeightWithDynamic*Float8CastTensor, but the handler is lazily initialized
         # on the first training step. We must register the safe globals before
@@ -564,12 +737,55 @@ class TrainEngine:
         else:
             set_options = StateDictOptions(cpu_offload=True, strict=True)
 
+        # DCP fills tensor-valued arguments in place, so snapshot current groups
+        # before loading. These groups already use model FQNs rather than integer IDs.
+        check_groups = load_optimizer and (not load_args or missing_optimizer_state == "initialize_missing")
+        current_groups = deepcopy(state_dict["optimizer"]["param_groups"]) if check_groups else []
         with profile_time_and_memory(f"[Load DCP from {weights_dir}]"):
+            metadata = None
+            if check_groups or (load_optimizer and isinstance(self.optimizer, Muon)):
+                metadata = dcp.FileSystemReader(weights_dir).read_metadata()
+            if load_optimizer and isinstance(self.optimizer, Muon):
+                assert metadata is not None
+                # DCP uses the destination's keys: request only numerical metadata
+                # that exists in the source, including when the current mode is legacy.
+                for index, group in enumerate(state_dict["optimizer"]["param_groups"]):
+                    prefix = f"optimizer.param_groups.{index}."
+                    for key, placeholder in (
+                        ("numerical_version", ""),
+                        ("momentum_format", ""),
+                        ("ns_epsilon", 0.0),
+                        ("momentum_type", ""),
+                        ("ns_coeff_type", ""),
+                        ("fp32_update_scaling", False),
+                    ):
+                        if prefix + key in metadata.state_dict_metadata:
+                            group.setdefault(key, placeholder)
+                        else:
+                            group.pop(key, None)
+            if check_groups:
+                assert metadata is not None
+                saved_group_keys = {
+                    key
+                    for key in metadata.state_dict_metadata
+                    if key.startswith("optimizer.param_groups.") and key.endswith(".params")
+                }
+                expected_group_keys = {
+                    f"optimizer.param_groups.{index}.params" for index in range(len(current_groups))
+                }
+                if saved_group_keys != expected_group_keys:
+                    raise ValueError("Checkpoint optimizer parameter-group count differs from current configuration")
+            missing_history = {}
+            if load_optimizer and missing_optimizer_state == "initialize_missing":
+                assert metadata is not None
+                missing_history = self._prepare_missing_optimizer_history(state_dict["optimizer"], metadata)
             dcp.load(
                 state_dict=state_dict,
                 checkpoint_id=weights_dir,
                 planner=InterleavedShardLoadPlanner(),
             )
+            for name, history in missing_history.items():
+                state_dict["optimizer"]["state"].setdefault(name, {}).update(history)
 
             set_model_state_dict(self.model, state_dict["model"], options=set_options)
 
@@ -579,20 +795,40 @@ class TrainEngine:
             optimizer_state_dict = state_dict["optimizer"]
             if not load_states:
                 logger.info("Not loading optimizer states")
-                optimizer_state_dict["state"] = {}
+                # Muon's LR ratios describe parameter layout, not update history.
+                # Dropping them makes the next Muon step fail after resetting state.
+                optimizer_state_dict["state"] = (
+                    {
+                        name: {"lr_ratio": state["lr_ratio"]} if "lr_ratio" in state else {}
+                        for name, state in optimizer_state_dict["state"].items()
+                    }
+                    if isinstance(self.optimizer, Muon)
+                    else {}
+                )
+            if isinstance(self.optimizer, Muon):
+                optimizer_state_dict = self.optimizer.prepare_checkpoint_load(
+                    optimizer_state_dict, load_args=load_args
+                )
+            if check_groups:
+                for index, (loaded, current) in enumerate(zip(optimizer_state_dict["param_groups"], current_groups)):
+                    if loaded["params"] != current["params"]:
+                        raise ValueError(
+                            f"Checkpoint optimizer parameter-group membership differs in group {index}; "
+                            "restore requires the same ordered parameter names"
+                        )
+                    if loaded.get("algorithm") != current.get("algorithm"):
+                        raise ValueError(
+                            f"Checkpoint optimizer parameter-group algorithm differs in group {index}; "
+                            "optimizer algorithm migration is unsupported"
+                        )
             if not load_args:
                 logger.info("Not loading arg defaults")
-                param_groups = self.optimizer.state_dict()["param_groups"]
-                # Now we only support one param_group. If we want to support different lr for different parameters,
-                # we may use multiple param_groups like:
-                assert len(param_groups) == 1, "Only one param_group is supported now"
-                init_defaults = param_groups[0]
-                init_defaults.pop("params")
-                for param_group in cast(List[Dict[str, Any]], optimizer_state_dict["param_groups"]):
-                    default_keys = list(filter(lambda x: x != "params", param_group.keys()))
-                    for key in default_keys:
-                        param_group.pop(key)
-                    param_group.update(init_defaults)
+                for loaded, current in zip(optimizer_state_dict["param_groups"], current_groups):
+                    step = loaded.get("step")
+                    loaded.clear()
+                    loaded.update(current)
+                    if step is not None:
+                        loaded["step"] = step
 
             set_optimizer_state_dict(
                 self.model,
@@ -600,6 +836,44 @@ class TrainEngine:
                 optim_state_dict=optimizer_state_dict,
                 options=set_options,
             )
+            self._validate_fused_grad_clip_optimizer()
+
+    def _prepare_missing_optimizer_history(self, optimizer_state_dict: dict, metadata: Any) -> dict:
+        """Omit only wholly absent legacy history from an otherwise strict DCP
+        request."""
+        historical_fields = {"momentum", "variance", "gate_momentum", "gate_variance", "gate_step"}
+        saved_keys = set(metadata.state_dict_metadata)
+        missing = {}
+        for name, state in optimizer_state_dict["state"].items():
+            expected = historical_fields.intersection(state)
+            if not expected:
+                continue
+            prefix = f"optimizer.state.{name}."
+            present = {field for field in expected if prefix + field in saved_keys}
+            if present == expected:
+                continue
+            if present:
+                raise ValueError(
+                    f"Checkpoint has partial optimizer history for {name!r}; missing {sorted(expected - present)}"
+                )
+            unknown = {key for key in saved_keys if key.startswith(prefix)} - {prefix + field for field in state}
+            if unknown:
+                raise ValueError(f"Checkpoint has incompatible optimizer history for {name!r}: {sorted(unknown)}")
+            # Allocate fresh history even when loading into an already-stepped engine.
+            # The prepared template preserves optimizer dtype and DTensor sharding; live
+            # history must not leak into a legacy parameter whose state was never saved.
+            missing[name] = {
+                field: torch.zeros_like(state[field]) if isinstance(state[field], torch.Tensor) else 0
+                for field in expected
+            }
+        for name, history in missing.items():
+            for field in history:
+                del optimizer_state_dict["state"][name][field]
+            if not optimizer_state_dict["state"][name]:
+                del optimizer_state_dict["state"][name]
+        if missing:
+            logger.warning(f"Initializing wholly absent legacy Muon history for parameters: {sorted(missing)}")
+        return missing
 
     def put_model_to_device(self, device: torch.device | str) -> bool:
         """Put the model to the given device."""
@@ -607,9 +881,18 @@ class TrainEngine:
         return True
 
     def put_optimizer_to_device(self, device: torch.device | str) -> bool:
-        """Move optimizer state according to the optimizer's residency
-        policy."""
-        return self.optimizer.put_state_to_device(device)
+        """Put the optimizer to the given device."""
+        if getattr(self.optim_cfg, "swap_optimizer", False):
+            return False
+        if not self.optimizer.state:
+            return False
+        for state in self.optimizer.state.values():
+            if isinstance(state, dict):
+                for key, val in state.items():
+                    if isinstance(val, torch.Tensor):
+                        state[key] = val.to(device, non_blocking=True)
+        DEVICE_MODULE.synchronize()
+        return True
 
     def _maybe_precompute_float8_dynamic_scale_for_fsdp(self):
         for model in self.model.modules():
@@ -623,7 +906,7 @@ class TrainEngine:
         # total_loss directly, rather than iterating through fields to sum losses here.
         # This would provide better separation of concerns and make the loss computation logic
         # more explicit and maintainable.
-        loss = torch.tensor(0.0, device=DEVICE)
+        loss = torch.zeros((), device=DEVICE)
         for key in model_outputs.model_fields:
             value = getattr(model_outputs, key)
             if "loss" in key and isinstance(value, torch.Tensor):

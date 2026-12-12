@@ -1,24 +1,17 @@
-# `xtuner.compile_cache` only uses the standard library and must run before any
-# third-party import: when local compile-cache mode is enabled it repoints
-# XTUNER_COMPILE_CACHE_DIR to the node-local warmed cache, which `xtuner/v1/__init__.py`
-# reads while setting the per-compiler cache paths.
-from xtuner import compile_cache
+import sys
+from pathlib import Path
+from typing import Annotated
 
+import torch
+import torch.distributed as dist
+from cyclopts import App, Parameter
+from cyclopts.group import Group
 
-compile_cache.activate_local_cache()
-
-from pathlib import Path  # noqa: E402
-from typing import Annotated  # noqa: E402
-
-import torch.distributed as dist  # noqa: E402
-from cyclopts import App, Parameter  # noqa: E402
-from cyclopts.group import Group  # noqa: E402
-
-from xtuner.v1.train.arguments import TrainingArguments  # noqa: E402
-from xtuner.v1.train.trainer import Trainer  # noqa: E402
-from xtuner.v1.utils import Config  # noqa: E402
-from xtuner.v1.utils.memory_watch import monitor_rank_memory  # noqa: E402
-from xtuner.v1.utils.misc import monkey_patch_hf_modules_cache  # noqa: E402
+from xtuner.v1.train.arguments import TrainingArguments
+from xtuner.v1.train.trainer import Trainer
+from xtuner.v1.utils import Config
+from xtuner.v1.utils.experiment_artifacts import record_experiment
+from xtuner.v1.utils.misc import monkey_patch_hf_modules_cache
 
 
 app = App(
@@ -34,6 +27,10 @@ def main(
         TrainingArguments | None, Parameter(group=Group("Training Arguments", sort_key=1), name="*")
     ] = None,
 ):
+    # Torch 2.9's recursive dict watchers can dereference freed dictionaries in
+    # Py_FinalizeEx, even after compiler.reset(). Keep normal guards and compile.
+    if torch.__version__.startswith("2.9.") and sys.version_info >= (3, 12):
+        setattr(torch._dynamo.config, "use_recursive_dict_tags_for_guards", False)
     monkey_patch_hf_modules_cache()
 
     if arguments is not None:
@@ -45,21 +42,48 @@ def main(
             raise ValueError("Must specify either `config` or `arguments`.")
         trainer_cfg = Config.fromfile(config)["trainer"]
 
-    with monitor_rank_memory(trainer_cfg.work_dir):
+    trainer = None
+    try:
         trainer = Trainer.from_config(trainer_cfg)
+        # All ranks must finish provenance capture before training starts.
+        snapshot_error: list[str | None] = [None]
+        if trainer.rank == 0:
+            try:
+                record_experiment(
+                    trainer.exp_dir,
+                    trainer._resolved_training_config(),
+                    source_root=Path(__file__).resolve().parents[4],
+                    config_path=config,
+                )
+            except Exception as error:
+                snapshot_error[0] = type(error).__name__
+        if dist.is_initialized():
+            dist.broadcast_object_list(snapshot_error, src=0)
+        if snapshot_error[0] is not None:
+            raise RuntimeError(f"Experiment snapshot failed ({snapshot_error[0]}); training has not started")
+    except BaseException:
+        try:
+            if trainer is not None:
+                trainer._exp_tracker.close()
+        finally:
+            # Release Dynamo's dictionary watchers while Python objects are alive.
+            # Leaving these until Py_FinalizeEx can crash compiled training on exit.
+            try:
+                torch.compiler.reset()
+            finally:
+                if dist.is_initialized():
+                    dist.destroy_process_group()
+        raise
+    try:
         trainer.fit()
-
-    # fit() ends with a global barrier; on abnormal exit this is skipped and the shared
-    # cache keeps its last consistent state.
-    cache_state = compile_cache.writeback(barrier=dist.barrier if dist.is_initialized() else None)
-
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
-    # A shared-filesystem merge can outlast the process-group timeout; keep it outside
-    # distributed synchronization while retaining automatic write-back in the CLI.
-    if cache_state is not None and cache_state.global_rank == 0:
-        compile_cache.merge_staging(cache_state)
+    finally:
+        # Release Dynamo's dictionary watchers while Python objects are alive.
+        # Leaving these until Py_FinalizeEx can crash compiled training on exit.
+        try:
+            torch.compiler.reset()
+        finally:
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 if __name__ == "__main__":

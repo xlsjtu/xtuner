@@ -3,7 +3,7 @@ import contextlib
 import os
 import types
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Callable, Literal, Self, Sequence, TypedDict, cast
+from typing import TYPE_CHECKING, Annotated, Callable, Literal, Sequence, TypedDict, cast
 
 import torch
 import torch.distributed as dist
@@ -13,13 +13,14 @@ from pydantic import ConfigDict, model_validator
 from torch import nn
 from torch.distributed._functional_collectives import all_reduce
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.distributed_c10d import ReduceOp
 from torch.distributed.fsdp import (
     CPUOffloadPolicy,
     MixedPrecisionPolicy,
 )
-from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 from tqdm import tqdm
-from typing_extensions import overload, override
+from typing_extensions import Self, overload, override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.data_proto import SequenceContext
@@ -31,12 +32,11 @@ from xtuner.v1.loss import (
     BalancingLossContext,
     BaseLossContext,
     LMHeadLossContext,
-    MTPE2ETVLossContext,
     MTPLossContext,
     ZLossConfig,
     ZLossContext,
 )
-from xtuner.v1.loss.mtp_loss import MTPE2ETVLossConfig, MTPLossConfig
+from xtuner.v1.loss.mtp_loss import MTPLossConfig
 from xtuner.v1.model.base import (
     DEFAULT_FLOAT8_CFG,
     BaseModel,
@@ -46,18 +46,17 @@ from xtuner.v1.model.base import (
     ModelOutputs,
     TorchCompileOption,
     TransformerConfig,
-    reduce_replicated_grads,
 )
 from xtuner.v1.model.utils import (
     ModelForwardExtraLogInfo,
     apply_activation_checkpointing,
-    is_checkpoint_replay,
     module_dict_repr,
 )
 from xtuner.v1.module import (
     GatedDeltaNetConfig,
     GreedyRouterConfig,
     KDAConfig,
+    LMHead,
     MHAConfig,
     MLAConfig,
     NoAuxRouter,
@@ -77,12 +76,12 @@ from xtuner.v1.module.decoder_layer.moe_decoder_layer import (
     MoEDecoderLayerOutput,
     MoEGate,
 )
-from xtuner.v1.module.mtp import MTPBlock, MTPLayer
-from xtuner.v1.module.mtp import MTPConfig as MTPConfig
+from xtuner.v1.module.moe_backend import SonicMoEBackendConfig
+from xtuner.v1.module.mtp import MTPBlock, MTPConfig, MTPLayer
+from xtuner.v1.module.router.lifecycle import begin_router_step, finish_router_step
 from xtuner.v1.utils import (
     get_device,
     get_logger,
-    is_sharded_placement,
     log_rank0,
 )
 from xtuner.v1.utils.activation_offload import async_save_on_cpu
@@ -116,6 +115,12 @@ MOE_NON_EP_COMPILE_CFG: dict[str, TorchCompileOption] = {
 
 MOE_EP_COMPILE_CFG = MOE_NON_EP_COMPILE_CFG.copy()
 MOE_EP_COMPILE_CFG.pop("xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward")
+
+SONICMOE_COMPILE_CFG = MOE_NON_EP_COMPILE_CFG.copy()
+SONICMOE_COMPILE_CFG.pop("xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEBlock.forward")
+SONICMOE_COMPILE_CFG["xtuner.v1.module.decoder_layer.moe_decoder_layer.MoEDecoderLayer.forward"] = TorchCompileOption(
+    fullgraph=False
+)
 
 
 class MoEModelOutputs(ModelOutputs):
@@ -152,7 +157,6 @@ class MoELossContextDict(TypedDict):
     balancing: BalancingLossContext | None
     z_loss: ZLossContext | None
     mtp: list[BaseLossContext] | None
-    mtp_e2e_tv: BaseLossContext | None
 
 
 class MoEConfig(TransformerConfig):
@@ -170,11 +174,15 @@ class MoEConfig(TransformerConfig):
     router: GreedyRouterConfig | NoAuxRouterConfig
     balancing_loss_cfg: BalancingLossConfig | None = BalancingLossConfig()
     z_loss_cfg: ZLossConfig | None = None
+    log_per_layer_maxvio: bool = False
     return_router_results: bool = False
     gate_bias: bool = False
     router_compute_dtype: Literal["float32", "native"] = "float32"
     moe_bias: bool = False
     moe_act_fn_cfg: MoEActFnConfig = MoEActFnConfig()
+    expert_backend: Annotated[Literal["grouped_gemm", "sonicmoe"], Parameter(group="moe")] = "grouped_gemm"
+    sonicmoe_cfg: SonicMoEBackendConfig = SonicMoEBackendConfig()
+    mtp_config: MTPConfig | None = None
     freeze_routers: bool = False
     router_async_offload: bool = False
     aux_loss_cfg: AuxLossConfig = AuxLossConfig()
@@ -185,10 +193,44 @@ class MoEConfig(TransformerConfig):
     embed_reshard_after_forward: bool = True
 
     @model_validator(mode="after")
-    def _validate_critic_head(self) -> Self:
-        """Reject MTP on value-head (critic) models."""
-        if self.head_config.type == "value_head" and self.mtp_config is not None:
-            raise ValueError("head_config.type='value_head' does not support MTP; set mtp_config=None")
+    def _validate_quantile_balance(self) -> Self:
+        if isinstance(self.router, NoAuxRouterConfig) and self.router.bias_update_method == "quantile":
+            if self.router_compute_dtype != "float32" or self.balancing_loss_cfg is not None:
+                raise ValueError("QB requires FP32 router computation and balancing_loss_cfg=None")
+            if self.ep_size != 1 or self.expert_tp_size != 1 or self.mtp_config is not None:
+                raise ValueError("QB currently supports vanilla DP without EP, ExpertTP or MTP")
+            if self.freeze_routers or not 0 < self.num_experts_per_tok < self.n_routed_experts:
+                raise ValueError("QB requires unfrozen routers and 0 < top_k < num_experts")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_expert_backend(self) -> Self:
+        if self.expert_backend != "sonicmoe":
+            return self
+
+        if self.ep_size != 1:
+            raise ValueError("The initial SonicMoE integration requires ep_size=1; EP support is not implemented yet.")
+        if self.expert_tp_size != 1:
+            raise ValueError(
+                "The initial SonicMoE integration requires expert_tp_size=1; ExpertTP support is not implemented yet."
+            )
+        if self.dispatcher is not None:
+            raise ValueError("SonicMoE owns token dispatch internally, so dispatcher must be None.")
+        if self.float8_cfg is not None:
+            raise ValueError("The initial SonicMoE integration supports BF16 only; float8_cfg must be None.")
+        if self.moe_act_fn_cfg.act_type != "swiglu":
+            raise ValueError("The initial SonicMoE integration supports the SwiGLU expert activation only.")
+        if self.sonicmoe_cfg.routing_mode == "token_rounding":
+            if not isinstance(self.router, GreedyRouterConfig):
+                raise ValueError("SonicMoE token rounding requires GreedyRouterConfig.")
+            if self.router.scoring_func != "softmax":
+                raise ValueError("SonicMoE token rounding requires softmax router scores.")
+            if self.router.use_grouped_router:
+                raise ValueError("SonicMoE token rounding does not support grouped expert selection.")
+            if not self.router.norm_topk_prob:
+                raise ValueError("SonicMoE token rounding requires norm_topk_prob=True.")
+            if self.router.router_scaling_factor != 1.0:
+                raise ValueError("SonicMoE token rounding requires router_scaling_factor=1.0.")
         return self
 
     def build(self) -> "MoE":
@@ -210,12 +252,13 @@ class MoE(BaseModel):
         config: MoEModelConfig
     """
 
+    supports_input_ngram = True
     config: MoEConfig
     ep_mesh: DeviceMesh | None = None
     expert_tp_mesh: DeviceMesh | None = None
     ep_tp_mesh: DeviceMesh | None = None
     dense_decoder_layer_cls = DenseDecoderLayer
-    moe_decoder_layer_cls = MoEDecoderLayer
+    moe_decoder_layer_cls: Callable[..., MoEDecoderLayer] = MoEDecoderLayer
     mtp_layer_cls = MTPLayer
     mtp_block_cls = MTPBlock
 
@@ -268,24 +311,23 @@ class MoE(BaseModel):
             self.ep_tp_mesh = None
 
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps, type=config.rms_norm_type)
-        self.lm_head = config.build_head()
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, bias=False)
 
         self.layers = self.build_layers(config)
         self.rotary_emb = self.build_rotary_embedding(config)
         self.embed_tokens = self.build_embeddings(config)
+        self.build_input_ngram()
         self.mtp_block = self.build_mtp_block(config) if config.mtp_config is not None else None
-        if self.mtp_block is not None and not self._mtp_training_enabled:
-            self.mtp_block.requires_grad_(False)
         self._configure_model_specific_layers()
-        # Per-dispatch grouped-GEMM row counts of the current train step; None outside one.
-        self._ep_recv_tokens: list[int] | None = None
+
+        self.fp32_layers = [self.rotary_emb]
 
         # TODO(@yehaochen): 把这两行移除 _maybe_compile_layers 要把 compile 相关的 setting 放到 fsdp_config 之外
         # _init_load_spec 放到 post init 里
         self._init_load_spec()
         self._maybe_enable_compile(self.compile_cfg)
 
-        self.offload_stream = torch.cuda.Stream()
+        self.offload_stream = torch.cuda.Stream() if DEVICE == "cuda" else None
         self.aux_loss: AuxLossContext = self.config.aux_loss_cfg.build(
             n_routed_experts=self.config.n_routed_experts,
             num_experts_per_tok=self.config.num_experts_per_tok,
@@ -303,15 +345,13 @@ class MoE(BaseModel):
 
     def _maybe_offload_router(self, tensor: torch.Tensor) -> torch.Tensor:
         if self.config.router_async_offload:
+            if self.offload_stream is None:
+                raise RuntimeError("Router activation offloading requires a CUDA stream")
             return async_offload_to_cpu(tensor, self.offload_stream)
         return tensor
 
     def _configure_model_specific_layers(self) -> None:
         return
-
-    @property
-    def _mtp_training_enabled(self) -> bool:
-        return self.mtp_block is not None and self.config.mtp_config is not None and not self.config.mtp_config.frozen
 
     def _saved_tensors_offload_ctx(
         self,
@@ -326,6 +366,8 @@ class MoE(BaseModel):
         if not tensors:
             return contextlib.nullcontext()
 
+        if self.offload_stream is None:
+            raise RuntimeError("Activation offloading requires a CUDA stream")
         data_ptrs = {tensor.data_ptr() for tensor in tensors}
         return async_save_on_cpu(
             h2d_stream=self.offload_stream,
@@ -420,8 +462,7 @@ class MoE(BaseModel):
             )
             stats_idx += 1
 
-        if self._mtp_training_enabled:
-            assert self.mtp_block is not None and self.config.mtp_config is not None
+        if self.mtp_block is not None and self.config.mtp_config is not None:
             mtp_config = self.config.mtp_config
             if mtp_config.share_weights:
                 end = stats_idx + mtp_config.num_layers
@@ -474,8 +515,7 @@ class MoE(BaseModel):
                 - "lm": LM loss context
                 - "balancing": Balancing loss context (if configured)
                 - "z_loss": Z-loss context (if configured)
-                - "mtp": Per-depth MTP loss contexts (if configured)
-                - "mtp_e2e_tv": Joint multi-depth MTP TV loss context (if configured)
+                - "mtp": MTP loss contexts (if configured)
 
         Note:
             Auxiliary loss contexts are built without parameters.
@@ -492,60 +532,33 @@ class MoE(BaseModel):
         self._add_auxiliary_loss("balancing", self.config.balancing_loss_cfg, _data_batch, res)
         self._add_auxiliary_loss("z_loss", self.config.z_loss_cfg, _data_batch, res)
 
-        # Add MTP loss contexts if MTP training is enabled.
-        if self._mtp_training_enabled:
-            mtp_config = self.config.mtp_config
-            assert mtp_config is not None
-            if mtp_config.loss_type == "e2e_tv":
-                tv_loss_cfg = MTPE2ETVLossConfig(
-                    ignore_idx=self.config.lm_loss_cfg.ignore_idx,
-                    mode="chunk",
-                    chunk_size=mtp_config.tv_loss_chunk_size,
-                    loss_reduction=self.config.lm_loss_cfg.loss_reduction,
-                    num_steps=mtp_config.num_layers,
-                    detach_mtp_lm_head_weight=mtp_config.detach_mtp_lm_head_weight,
+        # Add MTP loss contexts if MTP is enabled
+        if self.config.mtp_config is not None:
+            for mtp_idx in range(self.config.mtp_config.num_layers):
+                mtp_loss_cfg = MTPLossConfig(
+                    **self.config.lm_loss_cfg.model_dump(),
+                    mtp_depth=mtp_idx + 1,
+                    detach_mtp_lm_head_weight=self.config.mtp_config.detach_mtp_lm_head_weight,
                 )
-                tv_loss_ctx_list = self._build_loss_ctx(tv_loss_cfg, _data_batch, sp_mesh)
-                if tv_loss_ctx_list is not None:
-                    tv_loss_ctx_list = MTPE2ETVLossContext.build_batches(  # type: ignore[assignment]
-                        cast(list[MTPE2ETVLossContext], tv_loss_ctx_list),  # type: ignore[arg-type]
+                mtp_loss_ctx_list = self._build_loss_ctx(mtp_loss_cfg, _data_batch, sp_mesh)
+                if mtp_loss_ctx_list is not None:
+                    mtp_loss_ctx_list = MTPLossContext.build_batches(  # type: ignore[assignment]
+                        cast(list[MTPLossContext], mtp_loss_ctx_list),  # type: ignore[arg-type]
                         cu_seq_lens_list=cu_seq_lens_list,
                         sp_mesh=sp_mesh,
                     )
-                    for i, tv_loss_ctx in enumerate(tv_loss_ctx_list):
-                        res[i]["mtp_e2e_tv"] = tv_loss_ctx
-                for loss_ctx_dict in res:
-                    loss_ctx_dict["mtp"] = None
-                    if "mtp_e2e_tv" not in loss_ctx_dict:
-                        loss_ctx_dict["mtp_e2e_tv"] = None
-            else:
-                for mtp_idx in range(mtp_config.num_layers):
-                    mtp_loss_cfg = MTPLossConfig(
-                        **self.config.lm_loss_cfg.model_dump(),
-                        mtp_depth=mtp_idx + 1,
-                        detach_mtp_lm_head_weight=mtp_config.detach_mtp_lm_head_weight,
-                    )
-                    mtp_loss_ctx_list = self._build_loss_ctx(mtp_loss_cfg, _data_batch, sp_mesh)
-                    if mtp_loss_ctx_list is not None:
-                        mtp_loss_ctx_list = MTPLossContext.build_batches(  # type: ignore[assignment]
-                            cast(list[MTPLossContext], mtp_loss_ctx_list),  # type: ignore[arg-type]
-                            cu_seq_lens_list=cu_seq_lens_list,
-                            sp_mesh=sp_mesh,
-                        )
-                        for i, mtp_loss_ctx in enumerate(mtp_loss_ctx_list):
-                            if "mtp" not in res[i]:
-                                res[i]["mtp"] = []
-                            res[i]["mtp"].append(mtp_loss_ctx)  # type: ignore[union-attr]
+                    for i, mtp_loss_ctx in enumerate(mtp_loss_ctx_list):
+                        if "mtp" not in res[i]:
+                            res[i]["mtp"] = []
+                        res[i]["mtp"].append(mtp_loss_ctx)  # type: ignore[union-attr]
 
-                # Ensure all microbatches have both MTP keys.
-                for loss_ctx_dict in res:
-                    if "mtp" not in loss_ctx_dict:
-                        loss_ctx_dict["mtp"] = None
-                    loss_ctx_dict["mtp_e2e_tv"] = None
+            # Ensure all microbatches have mtp key
+            for loss_ctx_dict in res:
+                if "mtp" not in loss_ctx_dict:
+                    loss_ctx_dict["mtp"] = None
         else:
             for loss_ctx_dict in res:
                 loss_ctx_dict["mtp"] = None
-                loss_ctx_dict["mtp_e2e_tv"] = None
 
         return res  # type: ignore[return-value]
 
@@ -579,93 +592,41 @@ class MoE(BaseModel):
                 return_router_logits=return_router_logits,
             )
 
-    @override
-    def pre_micro_batch_forward(self, data_batches: Sequence[ModelItem]) -> DataBatchInfo:
-        # Record received tokens only between pre/post of a train step, so forward-only calls (e.g. RL logprob)
-        # never leak into the next step's EP load metrics.
-        if self.ep_mesh is not None and self.ep_mesh.size() > 1:
-            self._ep_recv_tokens = []
-            self._set_recv_tokens_hook(self._record_ep_recv_tokens)
-        return super().pre_micro_batch_forward(data_batches)
+    def expert_load_statistics(self, counts):
+        """Describe load rows; heterogeneous-bank adapters override this
+        hook."""
+        from xtuner.v1.loss.expert_load import expert_load_statistics
+
+        return expert_load_statistics(counts)
 
     def post_micro_batch_forward(self, batch_outputs: Sequence[MoEModelOutputs]) -> MoEBatchForwardInfo:
         base_info = super().post_micro_batch_forward(batch_outputs)
         logs_info = base_info["logs_info"]
-        logs_info.update(self._ep_load_info())
 
         first_tokens_per_expert = batch_outputs[0]["tokens_per_expert_global"]
         tokens_per_expert_global = torch.zeros_like(first_tokens_per_expert)
         for output in batch_outputs:
             tokens_per_expert_global += output["tokens_per_expert_global"]
 
-        avg_count_load = tokens_per_expert_global.float().mean(1)
-        max_load_i, _ = torch.max(tokens_per_expert_global, dim=1)
-        maxvio_all_layers = (max_load_i - avg_count_load) / avg_count_load
+        avg_count_load, max_load_i, _, labels = self.expert_load_statistics(tokens_per_expert_global)
+        maxvio_all_layers = (max_load_i - avg_count_load) / avg_count_load.clamp_min(
+            torch.finfo(avg_count_load.dtype).tiny
+        )
         maxvio = maxvio_all_layers.mean()
         logs_info["maxvio"] = maxvio.item()
+        if self.config.log_per_layer_maxvio:
+            values = maxvio_all_layers.tolist()
+            logs_info.update({f"maxvio/{label}": value for label, value in zip(labels, values, strict=True)})
+            logs_info["maxvio/worst_layer"] = max(values)
 
-        if self.need_update_bias:
+        if self.training and self.quantile_balance_enabled:
+            group = dist.group.WORLD if dist.is_initialized() else None
+            finish_router_step(self, group)
+        elif self.need_update_bias:
             self.update_bias(tokens_per_expert_global, avg_count_load)  # type: ignore
 
         moe_info = cast(MoEBatchForwardInfo, base_info)
         return moe_info
-
-    def _record_ep_recv_tokens(self, num_tokens: int) -> None:
-        # Activation checkpointing replays the dispatch during backward; count only the original forward.
-        if self._ep_recv_tokens is not None and not is_checkpoint_replay():
-            self._ep_recv_tokens.append(num_tokens)
-
-    def _set_recv_tokens_hook(self, hook: Callable[[int], None] | None) -> None:
-        for module in self.modules():
-            if isinstance(module, MoEDecoderLayer):
-                module.recv_tokens_hook = hook
-
-    def _ep_load_info(self) -> dict[str, float]:
-        # EP load imbalance, measured on what each rank actually computes: the grouped-GEMM rows (routed token
-        # copies, padding included) that land on its local experts after every dispatch. The balanced share of a
-        # dispatch is the mean over the rank's EP group, which equals n_tokens * topk for fixed-length packs.
-        #   ep_load_ratio       step-summed rows / balanced share -> expert compute time of this rank
-        #   ep_load_peak_ratio  max per-dispatch rows / balanced share -> transient dispatch buffers (memory)
-        #   ep_straggler_ratio  sum over dispatches of the EP-group max / balanced share -> the all-to-all waits
-        #                       for the busiest rank at every layer, so this is the step slowdown from imbalance
-        # Each ranges from 1.0 (balanced) to ep_size (the whole EP group routed to one rank).
-        recv_tokens = self._ep_recv_tokens
-        if recv_tokens is None:
-            return {}
-        self._ep_recv_tokens = None
-        self._set_recv_tokens_hook(None)
-        assert self.ep_mesh is not None
-        ep_size = self.ep_mesh.size()
-
-        # One all_gather per step. Every rank dispatches equally often: the dispatch collectives force it inside
-        # an EP group, and the per-forward WORLD all-reduce of aux-loss expert counts forces equal micro-batch
-        # counts across groups. Column 0 identifies the EP group by its lowest global rank.
-        ep_group_id = min(dist.get_process_group_ranks(self.ep_mesh.get_group()))
-        local = torch.tensor([ep_group_id, *recv_tokens], dtype=torch.int64, device=DEVICE)
-        gathered = local.new_empty(dist.get_world_size(), local.numel())
-        dist.all_gather_into_tensor(gathered, local)
-        gathered = gathered.cpu()
-
-        _, group_idx = gathered[:, 0].unique(return_inverse=True)  # [world]
-        recv = gathered[:, 1:].double()  # [world, n_dispatch]
-        n_groups = int(group_idx.max()) + 1
-        group_sum = recv.new_zeros(n_groups, recv.shape[1]).index_add_(0, group_idx, recv)
-        group_max = recv.new_zeros(n_groups, recv.shape[1]).index_reduce_(0, group_idx, recv, "amax")
-        fair_share = group_sum / ep_size  # [n_groups, n_dispatch]
-
-        load_ratio = recv.sum(dim=1) / fair_share.sum(dim=1)[group_idx]
-        peak_ratio = (recv / fair_share[group_idx]).amax(dim=1)
-        straggler_ratio = group_max.sum(dim=1) / fair_share.sum(dim=1)
-        rank = dist.get_rank()
-        return {
-            "ep_load_ratio": load_ratio[rank].item(),
-            "ep_load_ratio_max": load_ratio.max().item(),
-            "ep_load_ratio_max_rank": float(load_ratio.argmax()),
-            "ep_load_peak_ratio": peak_ratio[rank].item(),
-            "ep_load_peak_ratio_max": peak_ratio.max().item(),
-            "ep_load_peak_ratio_max_rank": float(peak_ratio.argmax()),
-            "ep_straggler_ratio": straggler_ratio.max().item(),
-        }
 
     def _micro_batch_forward(
         self,
@@ -690,7 +651,9 @@ class MoE(BaseModel):
         ), "intra-layer micro-batches must have the same local sequence length"
 
         # Prepare input embeddings for all micro-batches
-        if seq_ctx_list[0].input_ids is None:
+        if self.longcat_ngram is not None:
+            cat_hidden_states = torch.cat([self.embed_main_input(ctx) for ctx in seq_ctx_list], dim=1)
+        elif seq_ctx_list[0].input_ids is None:
             cat_hidden_states = torch.cat([ctx.inputs_embeds for ctx in seq_ctx_list], dim=1)  # type: ignore
         else:
             cat_input_ids = torch.cat([ctx.input_ids for ctx in seq_ctx_list], dim=1)  # type: ignore
@@ -748,8 +711,8 @@ class MoE(BaseModel):
 
         assert hidden_states_list, "XTuner Internal Error, found empty hidden states for domino EP"
 
-        if self._mtp_training_enabled:
-            assert self.mtp_block is not None and self.config.mtp_config is not None
+        if self.mtp_block is not None:
+            assert self.config.mtp_config is not None
 
             # Build a per-microbatch SequenceContext clone for MTP. We always run the MTP
             # block on every micro-batch so domino EP can overlap dispatch/combine across
@@ -777,31 +740,19 @@ class MoE(BaseModel):
             has_mtp_loss = False
             for micro_batch_idx, (loss_ctx_dict, mtp_outputs) in enumerate(zip(loss_ctx_list, mtp_outputs_per_mb)):
                 mtp_loss_ctx_list = loss_ctx_dict.get("mtp")
-                mtp_tv_loss_ctx = loss_ctx_dict.get("mtp_e2e_tv")
-                for mtp_idx, mtp_hidden in enumerate(mtp_outputs):
+                if mtp_loss_ctx_list is None:
+                    continue
+
+                micro_batch_mtp_losses = torch.tensor(0.0, device=DEVICE)
+                for mtp_idx, (mtp_hidden, mtp_ctx) in enumerate(zip(mtp_outputs, mtp_loss_ctx_list)):
+                    mtp_loss, _ = self.lm_head(mtp_hidden["hidden_states"], cast(MTPLossContext, mtp_ctx))
+                    micro_batch_mtp_losses += mtp_loss
+
                     if keep_router:
                         router_logits_list[micro_batch_idx][f"mtp_layer{mtp_idx}"] = mtp_hidden["router_logits"]
 
-                if mtp_tv_loss_ctx is not None:
-                    # The target branch is detached by the TV loss context. Keep the
-                    # original, unnormalized hidden_states_list untouched so the main
-                    # loss can still carry the MTP auxiliary loss below.
-                    target_hidden_states = self.norm(hidden_states_list[micro_batch_idx])
-                    draft_hidden_states = [mtp_hidden["hidden_states"] for mtp_hidden in mtp_outputs]
-                    mtp_loss, _ = self.lm_head(
-                        (target_hidden_states, draft_hidden_states),
-                        cast(MTPE2ETVLossContext, mtp_tv_loss_ctx),
-                    )
-                    mtp_losses += mtp_loss
-                    has_mtp_loss = True
-                elif mtp_loss_ctx_list is not None:
-                    micro_batch_mtp_losses = torch.tensor(0.0, device=DEVICE)
-                    for mtp_hidden, mtp_ctx in zip(mtp_outputs, mtp_loss_ctx_list):
-                        mtp_loss, _ = self.lm_head(mtp_hidden["hidden_states"], cast(MTPLossContext, mtp_ctx))
-                        micro_batch_mtp_losses += mtp_loss
-
-                    mtp_losses += micro_batch_mtp_losses / len(mtp_loss_ctx_list)
-                    has_mtp_loss = True
+                mtp_losses += micro_batch_mtp_losses / len(mtp_loss_ctx_list)
+                has_mtp_loss = True
 
             if has_mtp_loss:
                 # MTP routed experts feed the same balancing / z aux loss as the main MoE layers
@@ -924,8 +875,11 @@ class MoE(BaseModel):
             if layer_idx < self.config.first_k_dense_replace:
                 # Keep each micro-batch in its own SequenceContext while issuing
                 # one outer layer call, so FSDP materializes dense weights once.
-                dense_results = cast(DenseDecoderLayerMicroBatchOutput, layer_results)
-                hidden_states_list = dense_results["hidden_states"]
+                if isinstance(layer_results, tuple):
+                    hidden_states_list = list(layer_results)
+                else:
+                    dense_results = cast(DenseDecoderLayerMicroBatchOutput, layer_results)
+                    hidden_states_list = dense_results["hidden_states"]
                 continue
 
             layer_results = cast(MoEDecoderLayerMicroBatchOutput, layer_results)
@@ -956,7 +910,7 @@ class MoE(BaseModel):
                 world_size=z_world_size,
             )
 
-        return hidden_states_list
+        return cast(list[torch.Tensor], self._post_decoder_stack(hidden_states_list, previous_layer_results))
 
     def _forward(
         self,
@@ -967,7 +921,9 @@ class MoE(BaseModel):
         input_ids = seq_ctx.input_ids
         position_ids = seq_ctx.position_ids
 
-        if input_ids is not None:
+        if self.longcat_ngram is not None:
+            hidden_states = self.embed_main_input(seq_ctx)
+        elif input_ids is not None:
             hidden_states = self.embed_tokens(input_ids)
         else:
             assert seq_ctx.inputs_embeds is not None, "inputs_embeds should not be None when input_ids is None"
@@ -1031,14 +987,11 @@ class MoE(BaseModel):
         output["extra_info"] = extra_info
 
         # MTP forward pass and loss computation
-        mtp_loss_ctx_list = loss_ctx.get("mtp") if loss_ctx is not None else None
-        mtp_tv_loss_ctx = loss_ctx.get("mtp_e2e_tv") if loss_ctx is not None else None
         if (
-            self._mtp_training_enabled
+            self.mtp_block is not None
             and loss_ctx is not None
-            and (mtp_loss_ctx_list is not None or mtp_tv_loss_ctx is not None)
+            and (mtp_loss_ctx_list := loss_ctx.get("mtp")) is not None
         ):
-            assert self.mtp_block is not None
             mtp_seq_ctx = seq_ctx.copy(
                 input_ids=input_ids.clone() if input_ids is not None else None,
                 position_ids=position_ids.clone(),
@@ -1059,9 +1012,9 @@ class MoE(BaseModel):
                 seq_ctx=mtp_seq_ctx,
             )
 
-            # Accumulate MTP auxiliary losses and collect every recurrent step.
-            draft_hidden_states: list[torch.Tensor] = []
-            for idx, mtp_hidden in enumerate(mtp_outputs):
+            # Compute MTP losses for each depth
+            mtp_losses = torch.tensor(0.0, device=DEVICE)
+            for idx, (mtp_hidden, mtp_ctx) in enumerate(zip(mtp_outputs, mtp_loss_ctx_list)):
                 mtp_hidden_states = mtp_hidden["hidden_states"]
                 mtp_router_logits = mtp_hidden["router_logits"]
                 mtp_router_weights = mtp_hidden["router_weights"]
@@ -1085,24 +1038,11 @@ class MoE(BaseModel):
                     num_tokens_global=mtp_num_tokens_global,
                     world_size=mtp_z_world_size,
                 )
-                draft_hidden_states.append(mtp_hidden_states)
+                mtp_loss, _ = self.lm_head(mtp_hidden_states, cast(MTPLossContext, mtp_ctx))
+                mtp_losses += mtp_loss
 
-            if mtp_tv_loss_ctx is not None:
-                # One joint call is required: the acceptance products in Eq. 13
-                # couple all recurrent MTP steps.
-                mtp_losses, _ = self.lm_head(
-                    (hidden_states, draft_hidden_states),
-                    cast(MTPE2ETVLossContext, mtp_tv_loss_ctx),
-                )
-            else:
-                assert mtp_loss_ctx_list is not None
-                mtp_losses = torch.tensor(0.0, device=DEVICE)
-                for mtp_hidden_states, mtp_ctx in zip(draft_hidden_states, mtp_loss_ctx_list):
-                    mtp_loss, _ = self.lm_head(mtp_hidden_states, cast(MTPLossContext, mtp_ctx))
-                    mtp_losses += mtp_loss
-                mtp_losses = mtp_losses / len(mtp_loss_ctx_list)
-
-            # Both objectives are normalized over MTP depth internally; scale once.
+            # Average MTP losses across depths and scale
+            mtp_losses = mtp_losses / len(mtp_loss_ctx_list)
             scaled_mtp_loss = mtp_losses * self.config.mtp_config.loss_scaling_factor  # type: ignore
 
             # Add to total loss
@@ -1157,8 +1097,14 @@ class MoE(BaseModel):
             )
             previous_layer_results = cast(DenseDecoderLayerOutput | MoEDecoderLayerOutput, layer_results)
             if layer_idx < self.config.first_k_dense_replace:
-                dense_results = cast(DenseDecoderLayerOutput, layer_results)
-                hidden_states = dense_results["hidden_states"]
+                if isinstance(layer_results, torch.Tensor):
+                    hidden_states = layer_results
+                elif isinstance(layer_results, tuple):
+                    assert len(layer_results) == 1
+                    hidden_states = layer_results[0]
+                else:
+                    dense_results = cast(DenseDecoderLayerOutput, layer_results)
+                    hidden_states = dense_results["hidden_states"]
             else:
                 layer_results = cast(MoEDecoderLayerOutput, layer_results)
                 hidden_states = layer_results["hidden_states"]
@@ -1183,6 +1129,22 @@ class MoE(BaseModel):
             if self.config.return_hidden_states:
                 output["hidden_states"].append(hidden_states)
 
+        return cast(torch.Tensor, self._post_decoder_stack(hidden_states, previous_layer_results))
+
+    def _post_decoder_stack(
+        self,
+        hidden_states: torch.Tensor | list[torch.Tensor],
+        previous_layer_results: (
+            DenseDecoderLayerOutput
+            | DenseDecoderLayerMicroBatchOutput
+            | MoEDecoderLayerOutput
+            | MoEDecoderLayerMicroBatchOutput
+            | None
+        ),
+    ) -> torch.Tensor | list[torch.Tensor]:
+        """Null hook after the decoder loop (subclasses may mix cross-layer
+        state)."""
+        del previous_layer_results
         return hidden_states
 
     def _call_decoder_layer(
@@ -1198,6 +1160,8 @@ class MoE(BaseModel):
             | DenseDecoderLayerMicroBatchOutput
             | MoEDecoderLayerOutput
             | MoEDecoderLayerMicroBatchOutput
+            | torch.Tensor
+            | tuple[torch.Tensor, ...]
             | None
         ),
     ) -> (
@@ -1205,6 +1169,8 @@ class MoE(BaseModel):
         | DenseDecoderLayerMicroBatchOutput
         | MoEDecoderLayerOutput
         | MoEDecoderLayerMicroBatchOutput
+        | torch.Tensor
+        | tuple[torch.Tensor, ...]
     ):
         """Call one decoder layer and contain its activation-offload window.
 
@@ -1212,6 +1178,12 @@ class MoE(BaseModel):
         consume private cross-layer fields without widening the common decoder API.
         """
         if layer_idx < self.config.first_k_dense_replace:
+            if isinstance(hidden_states, list):
+                return decoder_layer(
+                    *hidden_states,
+                    position_embeddings=position_embeddings,
+                    seq_ctx=seq_ctx,
+                )
             return decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
@@ -1293,6 +1265,8 @@ class MoE(BaseModel):
                     router_config=config.router,
                     router_compute_dtype=config.router_compute_dtype,
                     moe_act_fn_cfg=config.moe_act_fn_cfg,
+                    expert_backend=config.expert_backend,
+                    sonicmoe_cfg=config.sonicmoe_cfg,
                     float8_cfg=config.float8_cfg,
                     layer_idx=layer_idx,
                     dispatcher=config.dispatcher,
@@ -1321,19 +1295,19 @@ class MoE(BaseModel):
         assert mtp_config is not None, "mtp_config must be provided"
 
         mtp_layers = []
-        # Get attention config for MTP layers (use last layer's config)
+        # Get attention config for MTP layers (use last layer's config by default)
         last_layer_idx = config.num_hidden_layers - 1
-        layers_type_list = config.layers_type
+        layer_type = mtp_config.decoder_layer_type or config.layers_type[last_layer_idx]
         attention_config: MLAConfig | MHAConfig | GatedDeltaNetConfig | KDAConfig
-        if layers_type_list[last_layer_idx] in ["full_attention", "sliding_attention"]:
+        if layer_type in ["full_attention", "sliding_attention"]:
             attention_config = config.attention
-        elif layers_type_list[last_layer_idx] == "linear_attention":
+        elif layer_type == "linear_attention":
             assert config.linear_attention is not None, (
                 "linear_attention config must be provided for linear_attention layer"
             )
             attention_config = config.linear_attention
         else:
-            raise ValueError(f"Unsupported layer type {layers_type_list[last_layer_idx]}")
+            raise ValueError(f"Unsupported layer type {layer_type}")
 
         num_physical_layer = 1 if mtp_config.share_weights else mtp_config.num_layers
         for i in range(num_physical_layer):
@@ -1353,13 +1327,15 @@ class MoE(BaseModel):
                 n_shared_experts=config.n_shared_experts,
                 with_shared_expert_gate=config.with_shared_expert_gate,
                 hidden_factor=config.hidden_factor,
-                layer_type=layers_type_list[last_layer_idx],
+                layer_type=layer_type,  # type: ignore[arg-type]
                 attention_config=attention_config,
                 rope_scaling_cfg=config.rope_scaling_cfg,
                 generate_config=config.generate_config,
                 router_config=config.router,
                 router_compute_dtype=config.router_compute_dtype,
                 moe_act_fn_cfg=config.moe_act_fn_cfg,
+                expert_backend=config.expert_backend,
+                sonicmoe_cfg=config.sonicmoe_cfg,
                 float8_cfg=config.float8_cfg,
                 layer_idx=config.num_hidden_layers + i,
                 dispatcher=config.dispatcher,
@@ -1384,13 +1360,7 @@ class MoE(BaseModel):
         )
 
     @override
-    def from_hf(
-        self,
-        hf_path: str | Path,
-        strict: bool = True,
-        *,
-        load_device: torch.device | str | None = None,
-    ) -> tuple:
+    def from_hf(self, hf_path: str | Path, strict: bool = True) -> tuple:
         # If model is built on meta device, we need to rebuild rotary embedding since from_hf will not
         # load the `inv_freq` of RotaryEmbedding which is a inpersisitent buffer.
         # This is used for training without FSDP.
@@ -1400,7 +1370,7 @@ class MoE(BaseModel):
         # self.rotary_emb = self.build_rotary_embedding(self.config).to(self.device)
 
         # logger.debug(f"before load hf: self.rotary_emb.sin_coef = {self.rotary_emb.sin_coef}, self.rotary_emb.cos_coef = {self.rotary_emb.cos_coef}")
-        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict, load_device=load_device)
+        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict)
         # logger.debug(f"after load hf: self.rotary_emb.sin_coef = {self.rotary_emb.sin_coef}, self.rotary_emb.cos_coef = {self.rotary_emb.cos_coef}")
 
         return loaded_keys, unloaded_keys, missing_keys
@@ -1409,17 +1379,21 @@ class MoE(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
     ) -> Self:
         if fsdp_config.hsdp_sharding_size is not None and self.config.expert_tp_size > 1:
             raise NotImplementedError("HSDP with ExpertTP is not supported")
 
         self.fsdp_config = fsdp_config
         assert self.fsdp_config.ep_size == self.config.ep_size
-        if self.config.head_fp32(self.fsdp_config):
-            self.precision.pin_unit(self.lm_head)
+        self.mp_policy = MixedPrecisionPolicy(
+            param_dtype=self.fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
+        )
+        if self.fsdp_config.fp32_lm_head:
+            lm_head_mp_policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
+        else:
+            lm_head_mp_policy = self.mp_policy
         self._init_device_mesh(fsdp_config)
+        self.shard_input_ngram()
 
         if self.config.float8_cfg is not None:
             # As we modify the shape of the model's parameters,
@@ -1455,7 +1429,6 @@ class MoE(BaseModel):
         mp_policy = MixedPrecisionPolicy(
             param_dtype=self.fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
         )
-        self.precision.set_default_mp_policy(mp_policy)
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
 
         for layer_idx, layer in tqdm(self.layers.items(), desc="[FSDP Sharding]"):
@@ -1477,6 +1450,7 @@ class MoE(BaseModel):
 
             self._fully_shard(
                 mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+                mp_policy=mp_policy,
                 reshard_after_forward=reshard_after_forward,
                 offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
                 module=layer,
@@ -1490,6 +1464,7 @@ class MoE(BaseModel):
 
         self._fully_shard(
             mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+            mp_policy=mp_policy,
             reshard_after_forward=self.config.embed_reshard_after_forward,
             offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
             module=self.embed_tokens,
@@ -1497,6 +1472,7 @@ class MoE(BaseModel):
 
         self._fully_shard(
             mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+            mp_policy=mp_policy,
             reshard_after_forward=self.fsdp_config.reshard_after_forward,
             offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
             module=self.norm,
@@ -1504,6 +1480,7 @@ class MoE(BaseModel):
 
         self._fully_shard(
             mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+            mp_policy=lm_head_mp_policy,
             reshard_after_forward=False,
             offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
             module=self.lm_head,
@@ -1524,6 +1501,7 @@ class MoE(BaseModel):
                 reshard_after_forward = mtp_idx != len(self.mtp_block.layers) - 1
                 self._fully_shard(
                     mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+                    mp_policy=mp_policy,
                     reshard_after_forward=reshard_after_forward,
                     offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
                     module=mtp_layer,
@@ -1540,6 +1518,7 @@ class MoE(BaseModel):
 
         self._fully_shard(
             mesh=self.fsdp_mesh if self.hsdp_mesh is None else self.hsdp_mesh,
+            mp_policy=mp_policy,
             reshard_after_forward=self.fsdp_config.reshard_after_forward,
             offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
         )
@@ -1550,40 +1529,119 @@ class MoE(BaseModel):
                 module.forward = types.MethodType(self.patched_emb_forward, module)  # type: ignore
 
         self._init_load_spec()
-        self._to_empty_meta(materialize_device)
+        self._to_empty_meta()
         return self
 
     @property
     @override
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
+        if self.config.expert_backend == "sonicmoe":
+            return SONICMOE_COMPILE_CFG
         if use_moe_ep_compile_cfg(self.config):
             return MOE_EP_COMPILE_CFG
         return MOE_NON_EP_COMPILE_CFG
 
     @property
+    def quantile_balance_enabled(self) -> bool:
+        """Whether the explicit router configuration selects QB.
+
+        Returns:
+            bool: True only for the opt-in quantile method.
+        """
+        return (
+            isinstance(self.config.router, NoAuxRouterConfig) and self.config.router.bias_update_method == "quantile"
+        )
+
+    def pre_micro_batch_forward(self, data_batches: Sequence[ModelItem]) -> DataBatchInfo:
+        """Start statistics for one complete accumulated training step.
+
+        Args:
+            data_batches (Sequence[ModelItem]): All microbatches of this step.
+
+        Returns:
+            DataBatchInfo: Unmodified framework batch metadata.
+        """
+        if self.training and self.quantile_balance_enabled:
+            for batch in data_batches:
+                mesh = batch["seq_ctx"].sequence_parallel_mesh
+                if mesh is not None and mesh.size() > 1:
+                    raise ValueError("QB currently requires sequence parallel size 1")
+            begin_router_step(self)
+        return super().pre_micro_batch_forward(data_batches)
+
+    @property
     def need_update_bias(self) -> bool:
         router_config = self.config.router
-        return isinstance(router_config, NoAuxRouterConfig) and router_config.router_bias_update_speed > 0
+        return (
+            isinstance(router_config, NoAuxRouterConfig)
+            and router_config.bias_update_method == "sign"
+            and router_config.router_bias_update_speed > 0
+        )
 
     @torch.no_grad  # type: ignore
     def scale_and_reduce_grad(self):
-        # Deliberately not calling `super()`: the selection below already covers every pinned FP32
-        # parameter (they are DTensors with a Replicate dimension), and reducing them twice would
-        # square the mean.
-        expert_parallel_size = (self.ep_mesh.size() if self.ep_mesh is not None else 1) * self.config.expert_tp_size
+        # MoE handles replicated gradients below, including expert-parallel
+        # placements. Only share the owner-table normalization with BaseModel.
+        self.scale_input_ngram_grad()
+        # Bucket gradients that need a cross-rank reduction by their target process
+        # group. Each bucket is reduced with a single coalesced NCCL all_reduce
+        # instead of one launch per parameter, which used to dominate latency for
+        # models with many small replicated tensors.
+        grads_by_group: dict[dist.ProcessGroup, list[torch.Tensor]] = {}
 
-        def jobs():
-            for name, param in self.trainable_parameters():
-                if param.grad is None:
-                    continue
-                # 中文注释：expert 参数会在 EP 和 expert TP 维度上看到全量 token 梯度和，
-                # 需要按参与该 expert 计算的 rank 数平均，才能对齐普通 DP/FSDP baseline。
-                if expert_parallel_size > 1 and ".experts" in name:
-                    param.grad.div_(expert_parallel_size)  # type: ignore
-                    continue
-                yield name, param
+        for name, param in self.trainable_parameters():
+            if param.grad is None:
+                continue
 
-        reduce_replicated_grads(jobs())
+            expert_parallel_size = (
+                self.ep_mesh.size() if self.ep_mesh is not None else 1
+            ) * self.config.expert_tp_size
+            # 中文注释：expert 参数会在 EP 和 expert TP 维度上看到全量 token 梯度和，
+            # 需要按参与该 expert 计算的 rank 数平均，才能对齐普通 DP/FSDP baseline。
+            if expert_parallel_size > 1 and ".experts" in name:
+                param.grad.div_(expert_parallel_size)  # type: ignore
+                continue
+
+            if not isinstance(param, DTensor):
+                continue
+
+            # FSDP2 already reduces its managed gradients across HSDP replicas
+            # during backward. Ignored FP32 parameters have only Replicate
+            # placements and still require the manual full-world mean below.
+            fsdp_managed = any(isinstance(placement, Shard) for placement in param.placements)
+            replicate_dim_names = tuple(
+                param.device_mesh.mesh_dim_names[i]
+                for i, p in enumerate(param.placements)
+                if isinstance(p, Replicate)
+                and not (fsdp_managed and param.device_mesh.mesh_dim_names[i].endswith("hsdp_replicate"))
+            )
+            if not replicate_dim_names:
+                continue
+
+            # `DeviceMesh.get_group()` only supports a single mesh dimension,
+            # so calling it directly on a multi-dim sub-mesh raises RuntimeError.
+            # `_flatten()` collapses all Replicate dims into a 1D mesh whose
+            # process group covers every rank across those dimensions, allowing
+            # a single all_reduce regardless of how many Replicate dims exist.
+            if len(replicate_dim_names) > 1:
+                flat_mesh = param.device_mesh[replicate_dim_names]._flatten()
+            else:
+                # In the case that only one replicate dim, in pt2.8 _flatten is worked due to a bug.
+                # in pt2.9.1 this bug is fixed and _flatten will raise error when the mesh is already 1D,
+                # which means replicate_dim_names represents an existing single mesh dimension
+                # so we directly get the submesh without flatten in this case.
+                flat_mesh = param.device_mesh[replicate_dim_names[0]]
+
+            grad = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
+            # Pre-scale locally so the SUM all_reduce below yields the mean across replicas.
+            grad.div_(flat_mesh.size())  # type: ignore
+            grads_by_group.setdefault(flat_mesh.get_group(), []).append(grad)  # type: ignore
+
+        # One coalesced all_reduce per process group covers all replicated grads.
+        for group, grads in grads_by_group.items():
+            with dist._coalescing_manager(group=group):
+                for grad in grads:
+                    dist.all_reduce(grad, ReduceOp.SUM, group=group)
 
     def cal_grad_norm(self, grads: list[DTensor], dtype=torch.float32):
         # Keep the established reduction order (and therefore FP8 training
@@ -1608,7 +1666,7 @@ class MoE(BaseModel):
             local_norm_squared = torch.linalg.vector_norm(local_grad, ord=2.0, dtype=dtype) ** 2
             if isinstance(grad, DTensor):
                 for i, placement in enumerate(grad.placements):
-                    if is_sharded_placement(placement):
+                    if isinstance(placement, Shard):
                         dist.all_reduce(local_norm_squared, group=grad.device_mesh.get_group(i))
                     elif isinstance(placement, Replicate):
                         pass
@@ -1713,9 +1771,17 @@ class MoE(BaseModel):
                 ),
             )
             self.fsdp_mesh = self.hsdp_mesh[f"{self.config.mesh_prefix}.hsdp_shard"]
+            # FP32 parameters ignored by FSDP must replicate over this named
+            # world mesh, including both HSDP dimensions. Otherwise BaseModel
+            # lazily creates an unnamed mesh that MoE gradient reduction cannot index.
+            self._world_mesh = self.hsdp_mesh
 
     def _replicate_other_params(self, model: nn.Module):
         def traverse(module: nn.Module) -> None:
+            from xtuner.v1.module.longcat_ngram.table import NgramTable
+
+            if isinstance(module, NgramTable):
+                return
             if isinstance(module, MoEBlock):
                 # Expert params are already partitioned by build_grouped_linear.
                 return

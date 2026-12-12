@@ -3,7 +3,7 @@ import os
 import pydoc
 from functools import partial
 from pathlib import Path
-from typing import Annotated, Iterable, Literal, Optional, Protocol, Union, overload, runtime_checkable
+from typing import Annotated, ClassVar, Iterable, Literal, Optional, Protocol, Union, cast, runtime_checkable
 
 import torch
 from cyclopts import Parameter
@@ -19,19 +19,24 @@ from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 from xtuner.v1.utils import get_logger, log_rank0, profile_time
 
 from ..datasets.collator import ColateItem
+from .attention_balanced_sampler import AttentionBalancedSampler
 from .collator import (
+    conceptlm_pretrain_collator,
     fake_collator,
-    glm53_vl_sft_collator,
     intern_s1_vl_sft_collator,
     qwen3_vl_sft_collator,
     sft_llm_collator,
+    single_sequence_sft_llm_collator,
 )
 from .dataloader import BaseDataloader, Dataloader
 from .jsonl import JsonlDataset
+from .megatron_indexed import MegatronIndexedDataset, resolve_megatron_prefixes
+from .ncp_packed import NCPPackedDataset, ncp_packed_collator
 from .packing import ExpandSoftPackDataset, HardPackDataset, MLLMPretrainHybridPackDataset, _LegacySoftPackDataset
 from .preset_pack import PresetPackDataset
 from .preset_sampler import PresetSampler
 from .sampler import LengthGroupedSampler, ParallelSampler
+from .tokenizer_provenance import validate_tokenizer_provenance
 from .utils import CachableTokenizeFunction, tokenizer_xxhash
 from .vlm_jsonl import VLMJsonlDataset
 
@@ -45,6 +50,7 @@ class DatasetConfig(BaseModel):
     anno_path: Annotated[str | Path, Parameter(group="dataset")]
     cache_dir: str | Path | None = None
     cache_tag: str | None = None
+    tokenizer_provenance_path: str | Path | None = None
     name: Annotated[str, Parameter(group="dataset")] = "default"
     class_name: Annotated[str, Parameter(group="dataset")] = "JsonlDataset"
     sample_ratio: Annotated[float, Parameter(group="dataset")] = 1.0
@@ -52,11 +58,18 @@ class DatasetConfig(BaseModel):
     enable_mmap_shared: Annotated[bool, Parameter(group="dataset")] = False
     media_root: Annotated[str | None, Parameter(group="dataset")] = ""
     disable_filter: Annotated[bool, Parameter(group="dataset")] = False
+    sequence_length: Annotated[
+        int | None,
+        Parameter(
+            group="dataset",
+            help="Source tokens per sample; causal SFT collators produce one fewer model token, so use target length + 1",
+        ),
+    ] = None
 
     def build(
         self,
         tokenize_fn: Optional["CachableTokenizeFunction"] = None,
-    ) -> "JsonlDataset":
+    ) -> "JsonlDataset | MegatronIndexedDataset | NCPPackedDataset":
         if self.class_name == "JsonlDataset":
             return JsonlDataset(
                 tokenize_fn=tokenize_fn,
@@ -79,6 +92,18 @@ class DatasetConfig(BaseModel):
                 media_root=self.media_root,
                 cache_dir=self.cache_dir,
                 cache_tag=self.cache_tag,
+            )
+        elif self.class_name == "MegatronIndexedDataset":
+            return MegatronIndexedDataset(
+                anno_path=self.anno_path,
+                sample_ratio=self.sample_ratio,
+                name=self.name,
+                sequence_length=self.sequence_length,
+            )
+        elif self.class_name == "NCPPackedDataset":
+            return NCPPackedDataset(
+                anno_path=self.anno_path,
+                sequence_length=self.sequence_length,
             )
         else:
             raise ValueError(f"Unsupported class_name: {self.class_name}")
@@ -106,8 +131,8 @@ DatasetConfigListAdatper = TypeAdapter(DatasetConfigList, config=ConfigDict(arbi
 # TODO: (huanghaian) Moving arguments to dataset config
 def build_datasets(
     dataset_config: DatasetConfigList, tokenizer: PreTrainedTokenizer, tokenizer_hash: str | None = None
-) -> list[JsonlDataset]:
-    datasets: list[JsonlDataset] = []
+) -> list[JsonlDataset | MegatronIndexedDataset | NCPPackedDataset]:
+    datasets: list[JsonlDataset | MegatronIndexedDataset | NCPPackedDataset] = []
     assert len(dataset_config) > 0
 
     if tokenizer_hash is None:
@@ -116,21 +141,32 @@ def build_datasets(
     for config in dataset_config:
         _dataset_config = config["dataset"]
         assert isinstance(_dataset_config, DatasetConfig)
+        if _dataset_config.tokenizer_provenance_path is not None:
+            validate_tokenizer_provenance(tokenizer, _dataset_config.tokenizer_provenance_path)
         _tokenize_fn_name = config["tokenize_fn"]
-        anno_path = _dataset_config.anno_path
-        if os.path.isfile(anno_path):
+        anno_path = Path(_dataset_config.anno_path)
+        if _dataset_config.class_name == "MegatronIndexedDataset":
+            all_anno_path = resolve_megatron_prefixes(anno_path)
+        elif _dataset_config.class_name == "NCPPackedDataset":
+            all_anno_path = [anno_path]
+        elif anno_path.is_file():
             all_anno_path = [anno_path]
         else:
             all_anno_path = [
-                os.path.join(anno_path, f)
-                for f in list_dir_or_file(anno_path, suffix=".jsonl", list_dir=False, recursive=True)
+                anno_path / f for f in list_dir_or_file(anno_path, suffix=".jsonl", list_dir=False, recursive=True)
             ]
         all_anno_path.sort()
         for anno_path in all_anno_path:
             _dataset_config = copy.deepcopy(_dataset_config)
             _dataset_config.anno_path = anno_path
             anno_name = os.path.basename(anno_path)  # for debug
-            _tokenize_fn = _tokenize_fn_name.build(tokenizer, tokenizer_hash=tokenizer_hash, anno_name=anno_name)
+            if _dataset_config.class_name in {
+                "MegatronIndexedDataset",
+                "NCPPackedDataset",
+            }:
+                _tokenize_fn = None
+            else:
+                _tokenize_fn = _tokenize_fn_name.build(tokenizer, tokenizer_hash=tokenizer_hash, anno_name=anno_name)
             _dataset = _dataset_config.build(_tokenize_fn)
             if get_rank() == 0:
                 logger.debug(
@@ -263,6 +299,9 @@ def build_dataloader(
 
 
 class BaseDataloaderConfig(BaseModel):
+    # Native prepacked inputs can own a padding contract independent of the HF tokenizer.
+    preserve_pad_token_id: ClassVar[bool] = False
+
     def build(
         self,
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
@@ -283,27 +322,29 @@ class DataloaderConfig(BaseDataloaderConfig):
     collator: Annotated[
         Literal[
             "sft_llm_collator",
+            "conceptlm_pretrain_collator",
+            "single_sequence_sft_llm_collator",
             "intern_s1_vl_sft_collator",
             "qwen3_vl_sft_collator",
-            "glm53_vl_sft_collator",
             "fake_collator",
         ]
         | str,
         Parameter(help="collator func name"),
     ] = "sft_llm_collator"
-    # Extra keyword arguments bound into the collator partial, for collators that need more than
-    # the four arguments the dataloader supplies itself. `glm53_vl_sft_collator` needs
-    # `image_token_id`/`merge_unit` to re-check its placeholder<->patch-count invariant after
-    # pack-level truncation; both are processor constants the dataloader cannot derive. Its
-    # `media_dtype` must track the vision tower's parameter dtype (bf16 by default; set
-    # torch.float32 when the tower is trained in fp32, at the cost of 2x media memory).
-    collator_kwargs: Annotated[dict, Parameter(help="extra kwargs bound into the collator")] = {}
-    pack_to_max_length: Annotated[bool, Parameter(help="whether to pack to max length")] = True
+    pack_to_max_length: Annotated[
+        bool,
+        Parameter(help="Pad inputs and targets to pack_max_length after causal shifting; padded targets are ignored"),
+    ] = True
     pack_level: Annotated[
         Literal["soft", "none", "__legacy", "hard", "mllm_hybrid", "preset"],
         Parameter(help="__legacy is only for debug; preset requires pack_config_path and sampler_config_path"),
     ] = "soft"
-    pack_max_length: Annotated[int, Parameter(help="pack max length")] = 32768
+    pack_max_length: Annotated[
+        int,
+        Parameter(
+            help="Maximum source tokens per pack before causal shifting; causal collators produce one fewer token"
+        ),
+    ] = 32768
     pack_chunk_size: Annotated[int, Parameter(help="pack chunk size")] = 10000
     pack_workers: Annotated[int, Parameter(help="pack workers")] = 8
     global_pack: Annotated[bool, Parameter(help="enable or disable global pack mode")] = True
@@ -327,9 +368,24 @@ class DataloaderConfig(BaseDataloaderConfig):
         Parameter(help="path to sampler order .npy (mmap read); required when pack_level='preset'"),
     ] = None
     round_up: Annotated[bool, Parameter(help="enable or disable round up mode")] = True
-    sp_media_dedup: Annotated[
-        bool, Parameter(help="Only the SP leader builds a runtime loader; broadcast complete batches")
+    shuffle: Annotated[bool, Parameter(help="shuffle dataset indices in ParallelSampler")] = True
+    dp_attention_balance: Annotated[
+        bool, Parameter(help="balance NCP packed attention costs within each global batch across DP ranks")
     ] = False
+
+    @model_validator(mode="after")
+    def _validate_dp_attention_balance(self):
+        if self.dp_attention_balance and (
+            self.pack_level != "none"
+            or self.sampler_type != "none"
+            or self.group_by_length
+            or self.collator != "ncp_packed_collator"
+        ):
+            raise ValueError(
+                "dp_attention_balance requires pack_level='none', sampler_type='none', "
+                "group_by_length=False and collator='ncp_packed_collator'"
+            )
+        return self
 
     @staticmethod
     def _force_preset_pack_settings(dataset_config_list: "DatasetConfigList") -> "DatasetConfigList":
@@ -366,17 +422,25 @@ class DataloaderConfig(BaseDataloaderConfig):
         return result
 
     def build_collator(self):
-        builtin = {
-            "sft_llm_collator": sft_llm_collator,
-            "intern_s1_vl_sft_collator": intern_s1_vl_sft_collator,
-            "qwen3_vl_sft_collator": qwen3_vl_sft_collator,
-            "glm53_vl_sft_collator": glm53_vl_sft_collator,
-            "fake_collator": fake_collator,
-        }
-        collator = builtin.get(self.collator) or pydoc.locate(self.collator)
-        if collator is None:
-            raise ImportError(f"Cannot locate collator: {self.collator}")
-        return partial(collator, **self.collator_kwargs) if self.collator_kwargs else collator
+        if self.collator == "sft_llm_collator":
+            return sft_llm_collator
+        elif self.collator == "conceptlm_pretrain_collator":
+            return conceptlm_pretrain_collator
+        elif self.collator == "single_sequence_sft_llm_collator":
+            return single_sequence_sft_llm_collator
+        elif self.collator == "intern_s1_vl_sft_collator":
+            return intern_s1_vl_sft_collator
+        elif self.collator == "qwen3_vl_sft_collator":
+            return qwen3_vl_sft_collator
+        elif self.collator == "fake_collator":
+            return fake_collator
+        elif self.collator == "ncp_packed_collator":
+            return ncp_packed_collator
+        else:
+            collator = pydoc.locate(self.collator)
+            if collator is None:
+                raise ImportError(f"Cannot locate collator: {self.collator}")
+            return collator
 
     @model_validator(mode="before")
     @classmethod
@@ -392,9 +456,6 @@ class DataloaderConfig(BaseDataloaderConfig):
                 raise ValueError("group_by_length must be False when pack_level is none.")
         return data
 
-    # Without an SP mesh, build always returns a loader. Only SP followers may
-    # return None; preserve the non-optional contract for existing callers.
-    @overload
     def build(
         self,
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
@@ -404,33 +465,7 @@ class DataloaderConfig(BaseDataloaderConfig):
         seed: int,
         shuffle: bool = True,
         total_step: int | None = None,
-        sp_mesh: None = None,
-    ) -> Dataloader: ...
-
-    @overload
-    def build(
-        self,
-        tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
-        dp_mesh: DeviceMesh | None,
-        global_batch_size: int,
-        micro_batch_size: int,
-        seed: int,
-        shuffle: bool = True,
-        total_step: int | None = None,
-        sp_mesh: DeviceMesh | None = None,
-    ) -> Dataloader | None: ...
-
-    def build(
-        self,
-        tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
-        dp_mesh: DeviceMesh | None,
-        global_batch_size: int,
-        micro_batch_size: int,
-        seed: int,
-        shuffle: bool = True,
-        total_step: int | None = None,
-        sp_mesh: DeviceMesh | None = None,
-    ) -> Dataloader | None:
+    ) -> Dataloader:
         if self.dataset_config_list is None:
             raise ValueError("dataset_config_list is required.")
 
@@ -506,7 +541,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                     )
                 log_rank0.info("[Dataset] Start loading PresetPackDataset.")
                 dataset = PresetPackDataset(
-                    datasets,
+                    cast(list[JsonlDataset | MegatronIndexedDataset], datasets),
                     pack_config_path=self.pack_config_path,
                     pack_max_length=self.pack_max_length,
                 )
@@ -519,18 +554,17 @@ class DataloaderConfig(BaseDataloaderConfig):
             logger.info(f"[Dataset] (Original) {ori_samples} samples.")
             logger.info(f"[Dataset] (Packed) {packed_samples} samples.")
 
-        # 所有 rank 先完成原有数据准备及 collective，避免 follower 提前退出造成缺员。
-        # 下面才是本地 sampler/collator/DataLoader 组装；follower 改从 SP 广播接收完整 batch。
-        # Everything above must run on ALL ranks (JSONL loading, tokenization/packing cache
-        # sync and their collectives); only the sampler/collator/DataLoader assembly below
-        # is rank-local. With SP batch dedup the SP-group followers skip that assembly and
-        # get complete batches from the per-step broadcast instead (no stub loader).
-        if self.sp_media_dedup and sp_mesh is not None and sp_mesh.size() > 1:
-            if sp_mesh.get_local_rank() != 0:
-                return None
-
         sampler: LengthGroupedSampler | ParallelSampler | RandomSampler | SequentialSampler | PresetSampler
-        if self.sampler_type == "preset":
+        if self.dp_attention_balance:
+            sampler = AttentionBalancedSampler(
+                dataset=dataset,
+                dp_mesh=dp_mesh,
+                global_batch_size=global_batch_size,
+                shuffle=self.shuffle if shuffle is True else shuffle,
+                seed=seed,
+                round_up=self.round_up,
+            )
+        elif self.sampler_type == "preset":
             assert isinstance(dataset, PresetPackDataset)
             assert self.sampler_config_path is not None
             sampler = PresetSampler(
@@ -567,7 +601,7 @@ class DataloaderConfig(BaseDataloaderConfig):
                 dataset=dataset,  # type: ignore[arg-type]
                 dp_mesh=dp_mesh,
                 global_batch_size=global_batch_size,
-                shuffle=shuffle,
+                shuffle=self.shuffle if shuffle is True else shuffle,
                 seed=seed,
                 round_up=self.round_up,
             )

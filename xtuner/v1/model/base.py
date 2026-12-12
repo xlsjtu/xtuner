@@ -2,12 +2,10 @@ import importlib
 import json
 import multiprocessing as py_mp
 import os
-import pydoc
 import re
-from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from functools import partial, reduce
+from functools import reduce
 from importlib import import_module
 from itertools import chain
 from math import prod
@@ -46,10 +44,18 @@ from xtuner.v1.float8.fsdp_utils import (
 )
 from xtuner.v1.loss import BaseLossConfig, BaseLossContext, CELossConfig
 from xtuner.v1.module.attention import GatedDeltaNetConfig, KDAConfig, MHAConfig, MLAConfig
-from xtuner.v1.module.mtp.config import MTPConfig
+from xtuner.v1.module.longcat_ngram import LongCatNgramConfig, LongCatNgramEmbedding
+from xtuner.v1.module.longcat_ngram.table import NgramTable
+from xtuner.v1.module.mtp import MTPConfig
 from xtuner.v1.module.rope import RopeParametersConfig, RopeScalingConfig
 from xtuner.v1.utils import get_device, get_logger, get_torch_device_module, log_rank0, profile_time_and_memory
 from xtuner.v1.utils.compile import MaybeCompile, is_compiled_function, maybe_compile
+from xtuner.v1.utils.gated_norm_checkpoint import (
+    GATED_NORM_METADATA_FILE,
+    check_gated_norm_metadata,
+    write_gated_norm_metadata,
+)
+from xtuner.v1.utils.import_utils import resolve_dotted_target
 from xtuner.v1.utils.load_spec import (
     HFSavePlan,
     LoadSpec,
@@ -124,6 +130,12 @@ class HFSaveCfg(PydanticBaseModel):
             ),
         ),
     ] = 1024**3 * 4
+    # TODO: `XTunerBaseModel` should also be able to specify which parameters to be trained in fp32,
+    # currently it could only be specified in HFSaveCfg
+    # Each entry is a **regex** pattern (passed to `re.search`) matched against the HF parameter name.
+    # Remember to escape literal dots, e.g. use r"model\.layers\.\d+\.weight" instead of
+    # r"model.layers.\d+.weight" to avoid unintended wildcard matches.
+    fp32_keys_pattern: Annotated[list[str] | None, Parameter(group="model")] = None
 
 
 class XTunerBaseModelConfig(PydanticBaseModel):
@@ -189,81 +201,6 @@ DEFAULT_FLOAT8_CFG = {
 }
 
 
-class HeadLoadPlan(NamedTuple):
-    allowed_missing: set[str]
-    allowed_extra: set[str]
-
-
-@dataclass
-class PreparedHFParams:
-    load_plans: dict[str, tuple[Any, list[torch.Tensor]]]
-    loaded_keys: set[str]
-    unloaded_keys: set[str]
-    missing_keys: set[str]
-    head_load: HeadLoadPlan
-
-
-class HeadConfig(PydanticBaseModel):
-    """Output head construction and checkpoint policy."""
-
-    model_config = ConfigDict(title="Head config", extra="forbid", protected_namespaces=())
-
-    type: Literal["lm_head", "value_head"] = "lm_head"
-
-    def build(self, hidden_size: int, vocab_size: int | None = None) -> nn.Linear:
-        from xtuner.v1.module.head import LMHead, ValueHead
-
-        if self.type == "value_head":
-            return ValueHead(hidden_size, bias=False)
-        if vocab_size is None:
-            raise ValueError("vocab_size is required to build an lm_head")
-        return LMHead(hidden_size, vocab_size, bias=False)
-
-    def map_hf_keys(self, runtime_name: str, family_keys: list[str]) -> list[str]:
-        if self.type == "lm_head" or not runtime_name.startswith("lm_head"):
-            return family_keys
-        return [re.sub(r"(^|\.)lm_head(?=\.|$)", r"\1value_head", key) for key in family_keys]
-
-    def validate_checkpoint(self, checkpoint_keys: set[str]) -> None:
-        has_value_head = any(re.search(r"(^|\.)value_head(?=\.|$)", key) for key in checkpoint_keys)
-        if self.type == "lm_head" and has_value_head:
-            raise RuntimeError(
-                "Cannot load a checkpoint containing value_head weights into an actor model: "
-                "the critic checkpoint has no vocabulary head."
-            )
-
-    def load_exceptions(
-        self,
-        head_spec: LoadSpec | None,
-        checkpoint_keys: set[str],
-        actor_hf_keys: list[str],
-    ) -> HeadLoadPlan:
-        if self.type == "lm_head":
-            return HeadLoadPlan(set(), set())
-        if head_spec is None:
-            raise ValueError(
-                "Critic model has head_config.type='value_head' but no load spec for "
-                "'lm_head.weight'. Check model initialization and _init_load_spec()."
-            )
-        value_head_keys = set(head_spec.global_hf_keys)
-        if value_head_keys <= checkpoint_keys:
-            return HeadLoadPlan(set(), set())
-        if value_head_keys & checkpoint_keys:
-            raise RuntimeError("Checkpoint contains only part of the value head")
-        return HeadLoadPlan(value_head_keys, set(actor_hf_keys))
-
-    def init_missing_head(self, head: nn.Linear, hidden_size: int) -> None:
-        from xtuner.v1.utils import init_params
-
-        value_head_std = 1.0 / (hidden_size + 1)
-        init_params(head.weight, partial(nn.init.normal_, mean=0.0, std=value_head_std))
-        log_rank0.info(
-            "Value head (runtime module lm_head) is initialized with "
-            f"Normal(mean=0, std={value_head_std:.6g}) because the checkpoint has no value_head weights; "
-            "the rest of the model is loaded from the checkpoint."
-        )
-
-
 class TransformerConfig(XTunerBaseModelConfig):
     """Base transformer configuration with unified RoPE parameters.
 
@@ -292,9 +229,10 @@ class TransformerConfig(XTunerBaseModelConfig):
     hidden_act: Annotated[str, Parameter(group="model")]  # key defined in `transformers.activations.ACT2CLS`
     attention: MLAConfig | MHAConfig
     linear_attention: Annotated[GatedDeltaNetConfig | KDAConfig | None, Parameter(group="model")] = None
+    mtp_config: MTPConfig | None = None
+    longcat_ngram: LongCatNgramConfig | None = None
     mlp_bias: Annotated[bool, Parameter(group="model")] = False
     tie_word_embeddings: Annotated[bool, Parameter(group="model")] = False
-    head_config: Annotated[HeadConfig, Parameter(group="model")] = Field(default_factory=HeadConfig)
     model_type: Annotated[str | None, Parameter(group="model")] = None  # TODO: yehaochen maybe should be removed
     generate_config: GenerateConfig | None = None
     return_hidden_states: Annotated[bool, Parameter(group="model")] = False
@@ -306,7 +244,6 @@ class TransformerConfig(XTunerBaseModelConfig):
     mesh_prefix: Annotated[str, Parameter(help="Prefix for device mesh configuration in distributed training")] = (
         "default"
     )
-    mtp_config: MTPConfig | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -472,45 +409,14 @@ class TransformerConfig(XTunerBaseModelConfig):
                 for i in range(self.num_hidden_layers)
             ]
 
-    def build_head(self) -> nn.Linear:
-        """Build the output head from ``head_config``.
-
-        Returns:
-            nn.Linear: LMHead for "lm_head", ValueHead (out_features=1) for "value_head".
-        """
-        return self.head_config.build(self.hidden_size, self.vocab_size)
-
-    @property
-    def tie_head(self) -> bool:
-        """Whether the current output head can share embedding weights."""
-        return self.head_config.type == "lm_head" and self.tie_word_embeddings
-
-    @model_validator(mode="after")
-    def _untie_value_head(self) -> Self:
-        # ``tie_word_embeddings`` is the single source of truth for weight tying;
-        # a value head can never tie with the embeddings, so normalize it here.
-        if self.head_config.type == "value_head" and self.tie_word_embeddings:
-            log_rank0.info(
-                "head_config.type='value_head' can never tie with the embeddings; "
-                "normalizing tie_word_embeddings=True to False."
-            )
-            self.tie_word_embeddings = False
-        return self
-
-    def head_fp32(self, fsdp_cfg: FSDPConfig) -> bool:
-        """Whether the output head runs in float32 under FSDP.
-
-        A value head reads the dedicated ``fp32_value_head`` switch instead of
-        ``fp32_lm_head``.
-        """
-        return fsdp_cfg.fp32_value_head if self.head_config.type == "value_head" else fsdp_cfg.fp32_lm_head
-
 
 class ModelOutputs(PydanticBaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
     hidden_states: list[torch.Tensor] | None = None
     logits: torch.Tensor | None = None
     loss: torch.Tensor | None = None  # TODO: `forward_only` mode for RL
+    ncp_loss: torch.Tensor | None = None
+    vq_loss: torch.Tensor | None = None
     extra_info: ModelForwardExtraLogInfo | dict | None = None  # TODO: `forward_only` mode for RL
 
     def free_nongrad_feature(self):
@@ -652,222 +558,6 @@ class _HFSaveBucketItem(NamedTuple):
     reconstruction_bytes: int
 
 
-def reduce_replicated_grads(params: Iterable[tuple[str, torch.Tensor]]) -> None:
-    """Mean-reduce the gradients that FSDP leaves unreduced.
-
-    Parameters kept outside FSDP's param groups exist as one full copy per rank, so PyTorch never
-    all-reduces their gradients. Replicas are grouped by their target process group and reduced with
-    one coalesced collective per group. Plain FSDP shards have no Replicate dimension and are skipped.
-
-    Args:
-        params (Iterable[tuple[str, torch.Tensor]]): Runtime names and the parameters to reduce; entries
-            whose ``grad`` is ``None`` are ignored.
-    """
-    grads_by_group: dict[dist.ProcessGroup, list[torch.Tensor]] = {}
-    for _, param in params:
-        if param.grad is None or not isinstance(param, DTensor):
-            continue
-        replicate_dims = [i for i, placement in enumerate(param.placements) if isinstance(placement, Replicate)]
-        if not replicate_dims:
-            continue
-
-        mesh = param.device_mesh
-        if mesh.ndim == 1:
-            # The single dimension is the replica dimension: a world mesh (Dense) or an EP sub-mesh.
-            group, replica_size = mesh.get_group(), mesh.size()
-        else:
-            assert mesh.mesh_dim_names is not None
-            dim_names = tuple(mesh.mesh_dim_names[i] for i in replicate_dims)
-            # `DeviceMesh.get_group()` only supports a single mesh dimension, so calling it directly on
-            # a multi-dim sub-mesh raises. `_flatten()` collapses all Replicate dims into a 1D mesh
-            # whose process group covers every rank across those dimensions, allowing a single
-            # all_reduce regardless of how many Replicate dims exist.
-            flat_mesh = mesh[dim_names]._flatten() if len(dim_names) > 1 else mesh[dim_names[0]]
-            group, replica_size = flat_mesh.get_group(), flat_mesh.size()
-
-        grad = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
-        # Pre-scale locally so the SUM all_reduce below yields the mean across replicas.
-        grad.div_(replica_size)
-        grads_by_group.setdefault(group, []).append(grad)
-
-    for group, grads in grads_by_group.items():
-        with dist._coalescing_manager(group=group):
-            for grad in grads:
-                dist.all_reduce(grad, dist.ReduceOp.SUM, group=group)
-
-
-class PrecisionPolicy:
-    """Single owner of one model instance's FP32 declarations.
-
-    A module declares its own precision intent with the instance attributes ``fp32_param_names`` and
-    ``fp32_buffer_names``, holding names relative to that module and independent of the HF checkpoint
-    namespace. Declarations are resolved into runtime names on first query and cached, because
-    ``fully_shard`` rebuilds every ``Parameter`` (fp32 master, DTensor, float8 padding) while the
-    runtime names stay stable.
-
-    Three kinds of declaration, each with its own FSDP and save semantics:
-
-    - **fp32 params**: kept as world-wide ``Replicate`` outside FSDP's param groups. They need one
-      explicit gradient reduction and are written back to the checkpoint as fp32.
-    - **fp32 buffers**: only protected from dtype casts. They are neither sharded nor reduced, and are
-      written back as fp32.
-    - **fp32 units** (``pin_unit``): an existing FSDP unit that simply computes in fp32. Its weights
-      are still sharded and are still saved as bf16.
-
-    Args:
-        model (BaseModel): The model instance that owns this policy.
-    """
-
-    def __init__(self, model: "BaseModel") -> None:
-        self._model = model
-        self._resolved = False
-        self._param_names: frozenset[str] = frozenset()
-        self._buffer_names: frozenset[str] = frozenset()
-        self._fp32_units: set[nn.Module] = set()
-        self._default_mp_policy: MixedPrecisionPolicy | None = None
-
-    @property
-    def param_names(self) -> frozenset[str]:
-        """Runtime names of the parameters that must stay in fp32 compute."""
-        self._resolve()
-        return self._param_names
-
-    def keeps_buffer(self, name: str) -> bool:
-        """Whether ``_to_device_dtype`` must preserve this buffer's dtype.
-
-        Args:
-            name (str): Runtime buffer name.
-
-        Returns:
-            bool: ``True`` when the buffer is declared as an fp32 buffer.
-        """
-        self._resolve()
-        return name in self._buffer_names
-
-    def save_dtype(self, name: str, runtime_dtype: torch.dtype, *, is_buffer: bool) -> torch.dtype:
-        """Checkpoint dtype for one runtime tensor.
-
-        Args:
-            name (str): Runtime parameter or buffer name.
-            runtime_dtype (torch.dtype): The dtype the tensor currently holds.
-            is_buffer (bool): Whether ``name`` refers to a buffer.
-
-        Returns:
-            torch.dtype: The dtype to write into the HF checkpoint.
-        """
-        self._resolve()
-        if is_buffer:
-            # Undeclared buffers keep their runtime dtype; changing them would alter existing checkpoints.
-            return torch.float32 if name in self._buffer_names else runtime_dtype
-        # Pinned units only affect compute: their weights still go out as bf16, on purpose.
-        return torch.float32 if name in self._param_names else torch.bfloat16
-
-    def pin_unit(self, module: nn.Module) -> None:
-        """Mark an existing FSDP unit to compute in fp32.
-
-        Args:
-            module (nn.Module): An ``nn.Module`` that ``fully_shard`` is later called on.
-        """
-        self._fp32_units.add(module)
-
-    def set_default_mp_policy(self, mp_policy: MixedPrecisionPolicy) -> None:
-        """Record the mixed precision shared by every unit that is not pinned.
-
-        Args:
-            mp_policy (MixedPrecisionPolicy): The model-wide policy built by ``fully_shard``.
-        """
-        self._default_mp_policy = mp_policy
-
-    def mp_policy(self, module: nn.Module) -> MixedPrecisionPolicy:
-        """Mixed precision for one FSDP unit.
-
-        Args:
-            module (nn.Module): The FSDP unit about to be sharded.
-
-        Returns:
-            MixedPrecisionPolicy: fp32 in/out for a pinned unit, the model-wide policy otherwise.
-        """
-        if module in self._fp32_units:
-            return MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
-        assert self._default_mp_policy is not None, (
-            f"{type(self._model).__name__}.fully_shard must call `precision.set_default_mp_policy` "
-            "before sharding any unit."
-        )
-        return self._default_mp_policy
-
-    def to_world_replicate(self, name: str, param: nn.Parameter, world_mesh: DeviceMesh) -> nn.Parameter:
-        """Rebuild ``param`` as a world-wide ``Replicate`` DTensor.
-
-        Idempotent: a parameter that already matches is returned unchanged, which keeps its identity
-        across MoE's layer-then-root ``fully_shard`` calls.
-
-        Args:
-            name (str): Runtime parameter name, used in error messages.
-            param (nn.Parameter): The parameter as currently registered.
-            world_mesh (DeviceMesh): The mesh covering every training replica.
-
-        Returns:
-            nn.Parameter: ``param`` itself when it is already world-wide ``Replicate``, otherwise a rebuilt
-            parameter.
-        """
-        if isinstance(param, DTensor):
-            if any(not isinstance(placement, Replicate) for placement in param.placements):
-                # Gathering shards is outside this path's responsibility.
-                raise ValueError(
-                    f"FP32 parameter {name} has non-replicate placements {tuple(param.placements)} on "
-                    f"mesh {param.device_mesh}; cannot rematerialize it as a world-wide replica "
-                    f"without gathering shards."
-                )
-            if param.device_mesh == world_mesh:
-                # MoE shards every layer and then the root; keep the parameter identity on the second pass.
-                return param
-            # A fully replicated sub-mesh already holds the full value on every rank: never gather.
-            local = param.to_local().detach()
-        else:
-            local = param
-        return nn.Parameter(
-            distribute_tensor(local, world_mesh, [Replicate() for _ in range(world_mesh.ndim)]),
-            requires_grad=param.requires_grad,
-        )
-
-    def _resolve(self) -> None:
-        if self._resolved:
-            return
-        clean = self._model._clean_param_name
-        actual_params: set[str] = set()
-        actual_buffers: set[str] = set()
-        declared_params: set[str] = set()
-        declared_buffers: set[str] = set()
-        for path, module in self._iter_owned_modules():
-            prefix = f"{path}." if path else ""
-            actual_params.update(clean(prefix + name) for name, _ in module.named_parameters(recurse=False))
-            actual_buffers.update(clean(prefix + name) for name, _ in module.named_buffers(recurse=False))
-            declared_params.update(clean(prefix + name) for name in getattr(module, "fp32_param_names", ()))
-            declared_buffers.update(clean(prefix + name) for name in getattr(module, "fp32_buffer_names", ()))
-
-        # Names are declared by hand, so a typo or a rename must fail on first use instead of silently
-        # leaving the tensor unpinned.
-        if missing := declared_params - actual_params:
-            raise ValueError(f"FP32 parameter declarations not found in the runtime model: {sorted(missing)}")
-        if missing := declared_buffers - actual_buffers:
-            raise ValueError(f"FP32 buffer declarations not found in the runtime model: {sorted(missing)}")
-
-        self._param_names = frozenset(declared_params)
-        self._buffer_names = frozenset(declared_buffers)
-        self._resolved = True
-
-    def _iter_owned_modules(self) -> Iterable[tuple[str, nn.Module]]:
-        def walk(module: nn.Module, path: str) -> Iterable[tuple[str, nn.Module]]:
-            yield path, module
-            for name, child in module.named_children():
-                if isinstance(child, BaseModel):
-                    # A nested model owns its own policy and resolves its own declarations.
-                    continue
-                yield from walk(child, f"{path}.{name}" if path else name)
-
-        yield from walk(self._model, "")
-
-
 class BaseModel(nn.Module):
     """Base class for all xtuner training models with HF checkpoint I/O
     support.
@@ -888,13 +578,17 @@ class BaseModel(nn.Module):
     hsdp_mesh: DeviceMesh | None = None
     fsdp_config: FSDPConfig | None = None
     config: XTunerBaseModelConfig
+    longcat_ngram: LongCatNgramEmbedding | None
 
     FSDP_SHARD_DIM = 0
+    supports_input_ngram = False
 
     def __init__(self, config: XTunerBaseModelConfig):
         super().__init__()
+        if getattr(config, "longcat_ngram", None) is not None and not self.supports_input_ngram:
+            raise ValueError("This model has not implemented the optional main-input n-gram contract.")
         self.config = config
-        self.precision = PrecisionPolicy(self)
+        self.longcat_ngram = None
 
         self._hf_path: Path | None = None  # type: ignore
         self._async_hf_tensor_cache: dict[tuple[Any, ...], torch.Tensor] = {}
@@ -905,55 +599,167 @@ class BaseModel(nn.Module):
         self._float8_handler: Float8Handler | None = None
 
     def set_hf(self, hf_path: str | Path):
+        check_gated_norm_metadata(self, hf_path, hf=True)
         self._hf_path = Path(hf_path)
+        ngram = getattr(self, "longcat_ngram", None)
+        metadata_path = self._hf_path / "longcat_ngram.json"
+        self._ngram_warm_start = False
+        if ngram is not None:
+            if metadata_path.exists():
+                metadata = json.loads(metadata_path.read_text())
+                if metadata.get("format") != "longcat-row-chunks-v1":
+                    raise ValueError("Unknown LongCat checkpoint format.")
+                if metadata["architecture"] != ngram.architecture():
+                    raise ValueError("LongCat checkpoint architecture differs from the configured model.")
+            elif ngram.config.warm_start_from_vanilla:
+                self._ngram_warm_start = True
+                from xtuner.v1.utils import default_init_weights
+
+                if any(parameter.is_meta for parameter in ngram.parameters()):
+                    ngram.to_empty(device=self.device)
+                default_init_weights(ngram)
+            else:
+                raise ValueError("Loading a vanilla checkpoint requires longcat_ngram.warm_start_from_vanilla=True.")
+        elif isinstance(self.config, TransformerConfig) and metadata_path.exists():
+            raise ValueError("This checkpoint requires LongCat; enable it before loading.")
 
     def from_hf(
-        self,
-        hf_path: str | Path,
-        strict: bool = True,
-        *,
-        load_device: torch.device | str | None = None,
+        self, hf_path: str | Path, strict: bool = True
     ) -> tuple[
         Annotated[set[str], "loaded keys"], Annotated[set[str], "unloaded keys"], Annotated[set[str], "missing keys"]
     ]:
-        """Load checkpoint parameters.
-
-        ``loaded_keys`` contains only runtime parameters read from the
-        checkpoint. A randomly initialized critic head is removed from
-        ``unloaded_keys`` and ``missing_keys`` but is not reported as loaded.
-        """
+        # Recompute from the complete HF key list and the current runtime layout.
+        # `__init__` still initializes the mapping for consumers that read it before checkpoint I/O.
         self._init_load_spec()
         self._assert_load_spec_initialized()
-        self._hf_path = Path(hf_path)
+        self.set_hf(hf_path)
+        ngram = getattr(self, "longcat_ngram", None)
 
         if isinstance(hf_path, Path):
             hf_path = str(hf_path)
 
         hf_loader = HFCheckpointLoader(hf_path)
-        head_load = self._prepare_head_load(hf_loader)
-        loaded_keys, unloaded_keys, missing_keys = self._load_params(
-            hf_loader,
-            strict=strict,
-            head_load=head_load,
-            load_device=load_device,
-        )
-        return self._finish_head_load(head_load, loaded_keys, unloaded_keys, missing_keys)
+        if ngram is not None:
+            if self._ngram_warm_start:
+                if any("longcat_ngram." in key for key in hf_loader.weight_map):
+                    raise ValueError("LongCat weights are present but their architecture metadata is missing.")
+            else:
+                fingerprint_key = self.load_spec_mapping["longcat_ngram.architecture_fingerprint"].global_hf_keys[0]
+                fingerprint = hf_loader.load(fingerprint_key) if fingerprint_key in hf_loader.weight_map else None
+                if fingerprint is None or not torch.equal(fingerprint.cpu(), ngram._fingerprint()):
+                    raise ValueError("LongCat checkpoint fingerprint does not match its architecture metadata.")
+        loaded_keys, unloaded_keys, missing_keys = self._load_params(hf_loader, strict=strict)
+        return loaded_keys, unloaded_keys, missing_keys
 
     @torch.no_grad()
-    def scale_and_reduce_grad(self):
-        """Reduce the gradients that FSDP does not reduce.
+    def scale_and_reduce_grad(self) -> None:
+        """Average gradients of replicated parameters explicitly excluded from
+        FSDP."""
+        self.scale_input_ngram_grad()
+        ignored_names: set[str] = getattr(self, "_fsdp_ignored_param_names", set())
+        grads_by_group: dict[dist.ProcessGroup, list[torch.Tensor]] = {}
+        for name, param in self.named_parameters():
+            if self._clean_param_name(name) not in ignored_names or param.grad is None:
+                continue
+            assert isinstance(param, DTensor)
+            assert all(isinstance(placement, Replicate) for placement in param.placements)
+            mesh = param.device_mesh
+            if mesh.ndim > 1:
+                mesh = mesh._flatten()
+            grad = param.grad.to_local() if isinstance(param.grad, DTensor) else param.grad
+            # Native LM loss uses an autograd-aware global SUM. Its backward
+            # contributes a world-size factor, even for SP-owned conv channels.
+            # Match the mean reduction applied to FSDP-managed gradients.
+            grad.div_(mesh.size())
+            grads_by_group.setdefault(mesh.get_group(), []).append(grad)
 
-        Pinned parameters live outside FSDP's param groups as one full copy per rank, so PyTorch never all-reduces
-        them. Ordinary FSDP shards have no Replicate dimension and need no help here.
-        """
-        pinned = self.precision.param_names
-        if not pinned:
-            return
-        reduce_replicated_grads(
-            (name, param)
-            for name, param in self.trainable_parameters()
-            if param.grad is not None and self._clean_param_name(name) in pinned
+        for group, grads in grads_by_group.items():
+            if os.environ.get("NCP_DEBUG_REDUCE_GROUPS") == "1":
+                sizes = [(tuple(g.shape), str(g.dtype)) for g in grads[:4]]
+                print(
+                    f"[REDUCE_GROUPS] rank={dist.get_rank()} "
+                    f"group_size={dist.get_world_size(group)} n_grads={len(grads)} "
+                    f"sample={sizes}",
+                    flush=True,
+                )
+            with dist._coalescing_manager(group=group):
+                for grad in grads:
+                    dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=group)
+
+    @torch.no_grad()
+    def scale_input_ngram_grad(self) -> None:
+        """Average owner-routed table gradients once before gradient
+        clipping."""
+        # CE's autograd all-reduce multiplies local derivatives by world_size.
+        # FSDP averages ordinary parameters; owner-routed rows already sum all
+        # producers and need that same average exactly once, before clipping.
+        for module in self.modules():
+            if isinstance(module, NgramTable) and module.owner_mesh is not None and module.weight.grad is not None:
+                module.weight.grad.div_(dist.get_world_size())
+
+    def build_input_ngram(self) -> None:
+        """Build the optional input module without replacing tied base
+        embeddings."""
+        config = getattr(self.config, "longcat_ngram", None)
+        model_config = cast(TransformerConfig, self.config)
+        self.longcat_ngram = (
+            LongCatNgramEmbedding(
+                config,
+                model_config.vocab_size,
+                model_config.hidden_size,
+                model_config.eos_token_id,
+                model_config.pad_token_id,
+            )
+            if config is not None
+            else None
         )
+
+    def shard_input_ngram(self) -> None:
+        """Assign the table to all token-producing ranks before FSDP
+        wrapping."""
+        module = getattr(self, "longcat_ngram", None)
+        if module is not None:
+            mesh = init_device_mesh(DEVICE, (dist.get_world_size(),), mesh_dim_names=("longcat_owner",))
+            module.table.shard(mesh)
+
+    def embed_main_input(self, seq_ctx: SequenceContext) -> torch.Tensor:
+        """Embed main decoder inputs; MTP continues to call the base embedding.
+
+        Args:
+            seq_ctx (SequenceContext): Tokens, optional base embeddings and global document boundaries.
+
+        Returns:
+            Tensor: Main decoder input, with LongCat fused exactly once when enabled.
+        """
+        module = getattr(self, "longcat_ngram", None)
+        if module is None:
+            if seq_ctx.input_ids is not None:
+                return cast(nn.Module, self.embed_tokens)(seq_ctx.input_ids)
+            assert seq_ctx.inputs_embeds is not None
+            return seq_ctx.inputs_embeds
+        if (
+            seq_ctx.pixel_values is not None
+            or seq_ctx.image_grid_thw is not None
+            or seq_ctx.deepstack_visual_embeds is not None
+            or seq_ctx.visual_pos_masks is not None
+        ):
+            raise ValueError("LongCat currently defines text inputs only; visual-token fusion is not defined.")
+        if seq_ctx.input_ids is None:
+            raise ValueError("LongCat needs input_ids even when inputs_embeds are supplied.")
+        base = seq_ctx.inputs_embeds
+        if base is None:
+            base = cast(nn.Module, self.embed_tokens)(seq_ctx.input_ids)
+        tokens = seq_ctx.raw_input_ids
+        if tokens is None:
+            raise ValueError("LongCat needs original token IDs at sequence-parallel boundaries.")
+        boundaries = torch.zeros_like(tokens, dtype=torch.bool)
+        starts = seq_ctx.cu_seq_lens_q[:-1].long()
+        boundaries[:, starts[starts < tokens.shape[1]]] = True
+        ids = module.hash(tokens, boundaries)
+        start = seq_ctx._shard_start
+        ids = ids[:, start : start + seq_ctx.input_ids.shape[1]]
+        output = module(base, ids)
+        return output.masked_fill(~seq_ctx.mask.unsqueeze(-1), 0)
 
     def cal_grad_norm(self, grads: list[DTensor], dtype=torch.float32):
         from xtuner.v1.utils.grad_norm import cal_grad_norm
@@ -961,67 +767,7 @@ class BaseModel(nn.Module):
         return cal_grad_norm(grads, dtype=dtype)
 
     def to_hf_key_list(self, key: str) -> list[str]:
-        """Convert an internal parameter name to the actual HuggingFace key
-        names.
-
-        This is the full mapping used by checkpoint I/O and test utilities:
-        model-family rules come from the ``_model_hf_keys`` hook (prefixes,
-        layer renames, tie-time lm_head -> embed_tokens), and value-head
-        critic models additionally rename ``lm_head.*`` to ``value_head.*``.
-
-        Args:
-            key (str): Internal parameter name.
-
-        Returns:
-            list[str]: HF key names as they appear in the checkpoint.
-        """
-        hf_keys = self._model_hf_keys(key)
-        head_cfg = getattr(self.config, "head_config", None)
-        if head_cfg is None:
-            return hf_keys
-        return head_cfg.map_hf_keys(self._clean_param_name(key), hf_keys)
-
-    def _model_hf_keys(self, key: str) -> list[str]:
-        """Model-family internal-name -> HF-key rules; subclasses override
-        this."""
         raise NotImplementedError()
-
-    def _prepare_head_load(self, checkpoint_loader: HFCheckpointLoader) -> HeadLoadPlan:
-        """Validate checkpoint role and compute head-only strict exemptions."""
-        head_cfg = getattr(self.config, "head_config", None)
-        if head_cfg is None:
-            return HeadLoadPlan(set(), set())
-        checkpoint_keys = set(checkpoint_loader.weight_map)
-        head_cfg.validate_checkpoint(checkpoint_keys)
-        return head_cfg.load_exceptions(
-            self.load_spec_mapping.get("lm_head.weight"),
-            checkpoint_keys,
-            self._model_hf_keys("lm_head.weight"),
-        )
-
-    @torch.no_grad()
-    def _finish_head_load(
-        self,
-        head_load: HeadLoadPlan,
-        loaded_keys: set[str],
-        unloaded_keys: set[str],
-        missing_keys: set[str],
-    ) -> tuple[set[str], set[str], set[str]]:
-        """Initialize an entirely absent critic head and reconcile key sets."""
-        if not head_load.allowed_missing:
-            return loaded_keys, unloaded_keys, missing_keys
-
-        lm_head = getattr(self, "lm_head", None)
-        if not isinstance(lm_head, nn.Linear):
-            raise TypeError(
-                "Cannot initialize critic value head: config has head_config.type='value_head' "
-                "but model.lm_head is not nn.Linear."
-            )
-        head_cfg = getattr(self.config, "head_config")
-        head_cfg.init_missing_head(lm_head, getattr(self.config, "hidden_size"))
-        unloaded_keys.discard("lm_head.weight")
-        missing_keys -= head_load.allowed_missing
-        return loaded_keys, unloaded_keys, missing_keys
 
     def trainable_parameters(self):
         params = [(name, param) for name, param in self.named_parameters() if param.requires_grad]
@@ -1030,8 +776,6 @@ class BaseModel(nn.Module):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
     ) -> Self:
         """Fully shard the model parameters."""
         self.fsdp_config = fsdp_config
@@ -1048,19 +792,20 @@ class BaseModel(nn.Module):
             for param in self.parameters():
                 param.requires_grad = False
 
-        mp_policy = MixedPrecisionPolicy(
-            param_dtype=self.fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
-        )
-        self.precision.set_default_mp_policy(mp_policy)
+        mp_policy = MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
 
         for module in self.modules():
             if module is self:
                 continue
             if isinstance(module, BaseModel):
-                module.fully_shard(fsdp_config, materialize_device=materialize_device)
+                module.fully_shard(fsdp_config)
 
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=self.fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
+        )
         self._fully_shard(
             mesh=self.fsdp_mesh,
+            mp_policy=mp_policy,
             reshard_after_forward=fsdp_config.reshard_after_forward,
             offload_policy=CPUOffloadPolicy() if self.fsdp_config.cpu_offload else None,
         )
@@ -1070,46 +815,96 @@ class BaseModel(nn.Module):
     def _fully_shard(
         self,
         mesh: DeviceMesh,
+        mp_policy: MixedPrecisionPolicy,
         reshard_after_forward: bool,
         offload_policy: CPUOffloadPolicy | None,
         module: nn.Module | None = None,
     ) -> None:
-        target = module or self
+        def traverse(module):
+            if isinstance(module, NgramTable):
+                # The table already owns a world-wide row layout and FP32 storage;
+                # a broad save pattern must never turn it into replicated state.
+                ignored_params.add(module.weight)
+                return
+            for name, param in module.named_parameters(recurse=False):
+                full_name = full_param_name_mapping[id(param)]
+                full_name = self._clean_param_name(full_name)
+                # Match fp32 patterns against the post-mapping HF keys (the names that actually land
+                # in the saved checkpoint), so this FSDP-ignore decision stays consistent with the
+                # save path (`_split_ignored_params` / `_get_save_dtype`). `load_spec_mapping` is
+                # built in `_init_load_spec` during __init__ (and rebuilt after fp8 padding), both
+                # of which run before `fully_shard`, so the lookup is always populated here.
+                load_spec = self.load_spec_mapping.get(full_name)
+                if load_spec is None:
+                    raise ValueError(f"Internal Error. Parameter {full_name} not found in load_spec_mapping.")
+                hf_name_list = load_spec.global_hf_keys
+
+                for hf_name in hf_name_list:
+                    if any(re.search(p, hf_name) for p in patterns):  # type: ignore
+                        self.__dict__.setdefault("_fsdp_ignored_param_names", set()).add(full_name)
+                        # FP32-ignored params must be world-wide replicas so
+                        # scale_and_reduce_grad / grad-norm cover every FSDP rank.
+                        # MoE may have already placed them on an EP-only (or EP x
+                        # expert-TP) mesh; normalize that layout here.
+                        if isinstance(param, DTensor):
+                            # Already DTensor(world_mesh, all Replicate) → no-op
+                            # (idempotent under MoE's layer-then-root _fully_shard).
+                            if param.device_mesh == self.world_mesh and all(
+                                isinstance(placement, Replicate) for placement in param.placements
+                            ):
+                                ignored_params.add(param)
+                                break
+                            # Any non-replicate placement → fail closed. Gathering
+                            # shards is outside this path's responsibility.
+                            if any(not isinstance(placement, Replicate) for placement in param.placements):
+                                raise ValueError(
+                                    f"FP32-ignored parameter {full_name} has non-replicate "
+                                    f"placements {tuple(param.placements)} on mesh "
+                                    f"{param.device_mesh}; cannot rematerialize as a "
+                                    f"world-wide replica without gathering shards."
+                                )
+                            # Fully-replicated DTensor on another mesh → rematerialize
+                            # via to_local() (local already holds the full value; never gather).
+                            local_param = param.to_local().detach()
+                        else:
+                            # Plain tensor → rematerialize onto world_mesh as all Replicate.
+                            local_param = param
+                        dist_param = nn.Parameter(
+                            distribute_tensor(
+                                local_param, self.world_mesh, [Replicate() for _ in range(self.world_mesh.ndim)]
+                            ),
+                            requires_grad=param.requires_grad,
+                        )
+                        module.register_parameter(name, dist_param)
+                        ignored_params.add(dist_param)
+                        break
+
+            for child in module.children():
+                traverse(child)
+
+        # Collect the parameters of `target` that match any fp32 pattern so they can be
+        # excluded from FSDP sharding (passed as `ignored_params`).
+        #
+        # We intentionally iterate over `self.named_parameters()` rather than
+        # `target.named_parameters()` so that `name` is always relative to the root model
+        # (`self`). This matters when `target` is a sub-module (e.g. `self.embed_tokens`):
+        # `target.named_parameters()` would yield bare names like `"weight"`, which
+        # `to_hf_key_list` cannot resolve correctly. By iterating from `self` we get the
+        # full path (e.g. `"embed_tokens.weight"`) and filter to `target`'s parameters
+        # using identity comparison.
+        full_param_name_mapping = {id(param): name for name, param in self.named_parameters()}
         ignored_params: set[nn.Parameter] = set()
-        pinned = self.precision.param_names
-        world_mesh = self.world_mesh
-        if pinned and world_mesh is not None:
-            # Map parameters back to their root-relative names via `self` rather than `target`: a
-            # sub-module target only exposes bare names like "weight". `remove_duplicate=False` keeps
-            # both names of a tied parameter (`embed_tokens.weight` / `lm_head.weight`), so a
-            # declaration under either name still matches.
-            names_by_id: dict[int, list[str]] = defaultdict(list)
-            for name, param in self.named_parameters(remove_duplicate=False):
-                names_by_id[id(param)].append(self._clean_param_name(name))
+        patterns = self.config.hf_save_cfg.fp32_keys_pattern
 
-            def traverse(mod: nn.Module) -> None:
-                for local_name, param in mod.named_parameters(recurse=False):
-                    names = names_by_id[id(param)]
-                    if not any(name in pinned for name in names):
-                        continue
-                    # FP32 parameters must be world-wide replicas so that `scale_and_reduce_grad`
-                    # and the grad norm cover every FSDP rank. MoE may already have placed them on
-                    # an EP-only (or EP x expert-TP) mesh; normalize that layout here.
-                    dist_param = self.precision.to_world_replicate(names[0], param, world_mesh)
-                    if dist_param is not param:
-                        mod.register_parameter(local_name, dist_param)
-                    ignored_params.add(dist_param)
-                for child in mod.children():
-                    traverse(child)
-
+        target = module or self
+        if patterns:
             traverse(target)
+        ignored_params.update(child.weight for child in target.modules() if isinstance(child, NgramTable))
 
         fully_shard(
             target,
             mesh=mesh,
-            # Single owner: `fp32_lm_head` pins units on the policy, every other unit takes the
-            # model-wide default registered by `fully_shard`.
-            mp_policy=self.precision.mp_policy(target),
+            mp_policy=mp_policy,
             reshard_after_forward=reshard_after_forward,
             offload_policy=offload_policy,
             ignored_params=ignored_params if ignored_params else None,
@@ -1121,6 +916,19 @@ class BaseModel(nn.Module):
         self._assert_load_spec_initialized()
         with profile_time_and_memory(f"[Saving HF to [{safetensors_prefix}]{hf_dir} cost]"):
             self._save_hf(hf_dir=hf_dir, save_dtype=save_dtype, safetensors_prefix=safetensors_prefix)
+        self.write_input_ngram_metadata(hf_dir)
+        if getattr(self, "longcat_ngram", None) is not None and dist.is_initialized():
+            dist.barrier()
+
+    def write_input_ngram_metadata(self, hf_dir: str | Path) -> None:
+        """Record LongCat architecture and row-chunk layout on the checkpoint
+        writer."""
+        ngram = getattr(self, "longcat_ngram", None)
+        if ngram is not None and (not dist.is_initialized() or dist.get_rank() == 0):
+            from xtuner.v1.module.longcat_ngram.checkpoint import write_ngram_metadata
+
+            key = self.load_spec_mapping["longcat_ngram.table.weight"].global_hf_keys[0]
+            write_ngram_metadata(ngram, hf_dir, key.removesuffix("table.weight"))
 
     def _init_async_hf_resources(self) -> None:
         if self._async_hf_resources is not None:
@@ -1429,7 +1237,7 @@ class BaseModel(nn.Module):
             return get_rope_embedding(config=config)
 
     def _init_load_spec(self) -> None:
-        if self.__class__._model_hf_keys is BaseModel._model_hf_keys:
+        if self.__class__.to_hf_key_list is BaseModel.to_hf_key_list:
             self.load_spec_mapping = {}
             return
 
@@ -1589,13 +1397,13 @@ class BaseModel(nn.Module):
             res[i][loss_name] = ctx  # type: ignore
 
     def pre_micro_batch_forward(self, data_batches: Sequence[ModelItem]) -> DataBatchInfo:
-        step_consumed_tokens = torch.tensor(0, device=DEVICE)
+        step_consumed_tokens = torch.zeros((), device=DEVICE, dtype=torch.long)
         step_seqlen_tokens = 0
-        step_consumed_img_tokens = torch.tensor(0.0, device=DEVICE)
-        efficient_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
-        total_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
-        img_efficient_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
-        img_total_forward_tokens = torch.tensor(0, device=DEVICE, dtype=torch.long)
+        step_consumed_img_tokens = torch.zeros((), device=DEVICE)
+        efficient_forward_tokens = torch.zeros((), device=DEVICE, dtype=torch.long)
+        total_forward_tokens = torch.zeros((), device=DEVICE, dtype=torch.long)
+        img_efficient_forward_tokens = torch.zeros((), device=DEVICE, dtype=torch.long)
+        img_total_forward_tokens = torch.zeros((), device=DEVICE, dtype=torch.long)
 
         for data in data_batches:
             seq_ctx = data["seq_ctx"]
@@ -1633,7 +1441,6 @@ class BaseModel(nn.Module):
     def post_micro_batch_forward(self, batch_outputs: Sequence[ModelOutputs]) -> BatchForwardInfo:
         train_engine_extra_info = ModelForwardExtraLogInfo()
 
-        local_total_loss = torch.tensor(0.0, device=DEVICE)
         reduced_other_losses: dict[str, float] = {}
 
         for output in batch_outputs:
@@ -1642,7 +1449,6 @@ class BaseModel(nn.Module):
                 obj = getattr(output_copy, name)
                 if "loss" in name and isinstance(obj, torch.Tensor):
                     loss_item = obj.item()
-                    local_total_loss += loss_item
                     reduced_name = f"reduced_{name}"
 
                     if reduced_name not in reduced_other_losses:
@@ -1667,6 +1473,12 @@ class BaseModel(nn.Module):
             extra_info=train_engine_extra_info,
         )
         return ret
+
+    def _get_save_dtype(self, name: str, dtype: torch.dtype) -> torch.dtype:
+        patterns = self.config.hf_save_cfg.fp32_keys_pattern
+        if patterns and any(re.search(p, name) for p in patterns):
+            return torch.float32
+        return dtype
 
     def _get_hf_param(
         self,
@@ -1703,6 +1515,9 @@ class BaseModel(nn.Module):
         assert not (preserved_fused_shard_group is not None and target_fused_key_partition is not None), (
             "preserved_fused_shard_group and target_fused_key_partition are mutually exclusive RL policies."
         )
+        ngram = getattr(self, "longcat_ngram", None)
+        if ngram is not None and dtype != torch.bfloat16:
+            raise NotImplementedError("LongCat HF exports currently require save_dtype=torch.bfloat16.")
         if not params:
             return
 
@@ -1714,6 +1529,12 @@ class BaseModel(nn.Module):
         buffer_names = {self._clean_param_name(name) for name, _ in self.named_buffers()}
 
         for param, load_spec in params:
+            if ngram is not None and load_spec.name == "longcat_ngram.table.weight":
+                from xtuner.v1.module.longcat_ngram.checkpoint import iter_table_chunks
+
+                for key, chunk in iter_table_chunks(ngram.table, load_spec.global_hf_keys[0]):
+                    yield [key], [chunk]
+                continue
             save_item = self._make_hf_save_item(
                 param,
                 load_spec,
@@ -1756,12 +1577,11 @@ class BaseModel(nn.Module):
         # LoadSpec records both continuous and interleaved shard history, so every
         # parameter enters the same SavePlan path from its runtime-local tensor.
         runtime_tensor = param._local_tensor if isinstance(param, DTensor) else param
-        if runtime_tensor.is_floating_point():
-            # Parameters and buffers share one declaration list, so a fused parameter writes all of its
-            # HF keys with the same dtype instead of only the first one.
-            save_dtype = self.precision.save_dtype(load_spec.name, runtime_tensor.dtype, is_buffer=is_buffer)
+        if runtime_tensor.is_floating_point() and not is_buffer:
+            save_dtype = self._get_save_dtype(load_spec.global_hf_keys[0], torch.bfloat16)
             checkpoint_tensor = runtime_tensor.to(dtype=save_dtype)
         else:
+            # Persistent buffers, e.g. FoPE rotary coefficients, keep their runtime dtype.
             checkpoint_tensor = runtime_tensor
 
         save_plan = load_spec.plan_hf_save(
@@ -2028,9 +1848,10 @@ class BaseModel(nn.Module):
 
         if self.config.hf_config is not None:
             self.config.save_hf(hf_dir)
+            self._copy_missing_hf_auxiliary_files(hf_dir)
         elif self._hf_path is not None:
             for file in cast(Path, self._hf_path).iterdir():
-                if file.suffix != ".safetensors":
+                if file.suffix != ".safetensors" and file.name != GATED_NORM_METADATA_FILE:
                     target_path = hf_dir / file.name
                     if file.is_file():
                         copy(file, target_path)
@@ -2040,8 +1861,30 @@ class BaseModel(nn.Module):
             raise RuntimeError("Internal Error, both self.config.hf_config and self._hf_path are None")
 
         with open(hf_dir / "model.safetensors.index.json", "w") as f:
-            index = {"weight_map": dict(weight_map)}
+            index = {"weight_map": dict(weight_map), "metadata": {}}
             json.dump(index, f, indent=2, ensure_ascii=False)
+        self.write_input_ngram_metadata(hf_dir)
+        write_gated_norm_metadata(self, hf_dir, hf=True)
+
+    def _copy_missing_hf_auxiliary_files(self, hf_dir: Path) -> None:
+        """Keep tokenizer and remote-code files beside a reconstructed
+        config."""
+        if self._hf_path is None:
+            return
+
+        weight_suffixes = {".bin", ".pt", ".pth", ".safetensors"}
+        for file in self._hf_path.iterdir():
+            target_path = hf_dir / file.name
+            if (
+                target_path.exists()
+                or file.suffix in weight_suffixes
+                or file.name in ("model.safetensors.index.json", GATED_NORM_METADATA_FILE)
+            ):
+                continue
+            if file.is_file():
+                copy(file, target_path)
+            else:
+                copytree(file, target_path, ignore_dangling_symlinks=True, dirs_exist_ok=True)
 
     def _save_hf(
         self, hf_dir: Path | str, save_dtype: torch.dtype = torch.bfloat16, safetensors_prefix: str = "model"
@@ -2128,185 +1971,45 @@ class BaseModel(nn.Module):
         weight_map = reduce(lambda x, y: x | y, weight_map_list)
 
         if not dist.is_initialized() or dist.get_rank() == 0:
-            if self.config.hf_config is None and self._hf_path is None:
-                raise RuntimeError("Internal Error, both self.config.hf_config and self._hf_path are None")
-
-            if self.config.hf_config is not None:
-                self.config.save_hf(hf_dir)
-            else:  # if self._hf_path is not None:
-                for file in cast(Path, self._hf_path).iterdir():
-                    if file.suffix != ".safetensors":
-                        # Copy the model config and tokenizer files to the save path
-                        target_path = hf_dir / file.name
-                        if file.is_file():
-                            copy(file, target_path)
-                        else:
-                            copytree(file, target_path, ignore_dangling_symlinks=True, dirs_exist_ok=True)
-
-            # write or overwrite `model.safetensors.index.json`
-            with open(hf_dir / "model.safetensors.index.json", "w") as f:
-                index = {"weight_map": weight_map}
-                json.dump(index, f, indent=2, ensure_ascii=False)
+            self._write_hf_index_and_config(hf_dir, weight_map)
 
         if dist.is_initialized():
             torch.distributed.barrier()
 
-    def prepare_hf(self, hf_path: str | Path, strict: bool = True) -> PreparedHFParams:
-        """Read HF tensors into CPU memory without materializing the model."""
-        self._init_load_spec()
-        self._assert_load_spec_initialized()
-        self._hf_path = Path(hf_path)
-        if isinstance(hf_path, Path):
-            hf_path = str(hf_path)
-        checkpoint_loader = HFCheckpointLoader(hf_path)
-        head_load = self._prepare_head_load(checkpoint_loader)
-        present_hf_keys = set(checkpoint_loader.weight_map)
-        expected_hf_keys = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
+    def _load_params(self, checkpoint_loader: HFCheckpointLoader, strict=True) -> tuple:
+        matched_hf_keys: set[str] = set(checkpoint_loader.weight_map)
+        expected_hf_keys: set[str] = set(chain(*(spec.global_hf_keys for spec in self.load_spec_mapping.values())))
         expected_keys = set(self.state_dict())
-        allowed_missing = head_load.allowed_missing
-        allowed_extra = head_load.allowed_extra
-        if strict:
-            missing = expected_hf_keys - present_hf_keys - allowed_missing
-            unexpected = present_hf_keys - expected_hf_keys - allowed_extra
-            if missing or unexpected:
-                raise RuntimeError(
-                    f"Missing keys in checkpoint: {missing or '{}'}. Unexpected keys: {unexpected or '{}'}."
-                )
-        missing_keys: set[str] = set()
-        loaded_keys: set[str] = set()
-        load_plans: dict[str, tuple[Any, list[torch.Tensor]]] = {}
+        warm_ngram = getattr(self, "_ngram_warm_start", False)
+        ngram = getattr(self, "longcat_ngram", None)
+        table_key = None
+        if ngram is not None:
+            from xtuner.v1.module.longcat_ngram.checkpoint import load_table_chunks, table_chunk_keys
 
-        @torch.no_grad()
-        def _prepare_module(module: nn.Module, module_prefix: str) -> None:
-            for name, _ in chain(
-                module.named_parameters(recurse=False, prefix=module_prefix),
-                module.named_buffers(recurse=False, prefix=module_prefix),
-            ):
-                name = self._clean_param_name(name)
-                if name not in expected_keys:
-                    continue
-                load_spec = self.load_spec_mapping.get(name)
-                if load_spec is None:
-                    raise RuntimeError(f"Internal Error. Parameter {name} not found in load_spec_mapping.")
-                load_plan = load_spec.plan_hf_load()
-                loaded_tensors, param_missing = self._read_hf_tensors(
-                    load_plan.hf_keys,
-                    checkpoint_loader,
-                    device=torch.device("cpu"),
-                )
-                if param_missing:
-                    missing_keys.update(param_missing)
-                else:
-                    # Keep only the source regions owned by this rank.  This is
-                    # important for CPU Teacher prefetch: retaining the full
-                    # checkpoint tensor here defeats FSDP sharding and can
-                    # multiply host-memory usage by the world size.
-                    local_load_plan, local_tensors = load_plan.localize_checkpoint(
-                        loaded_tensors,
-                        self.hf_tensor_to_canonical,
-                    )
-                    load_plans[name] = (local_load_plan, local_tensors)
-                    loaded_keys.add(name)
-            for name, child in module.named_children():
-                prefix = f"{module_prefix}.{name}" if module_prefix else name
-                _prepare_module(child, prefix)  # noqa: F821
-
-        try:
-            _prepare_module(self, "")
-        finally:
-            # Break the recursive closure cycle so it does not retain the loader or model until cyclic GC.
-            del _prepare_module
-        unloaded_keys = expected_keys - loaded_keys
-        if strict:
-            bad_missing = missing_keys - allowed_missing
-            bad_unloaded = {
-                name
-                for name in unloaded_keys
-                if not set(self.load_spec_mapping[name].global_hf_keys) <= allowed_missing
-            }
-            if bad_missing or bad_unloaded:
-                raise RuntimeError(
-                    f"Internal error, Missing keys in checkpoint: {bad_missing or '{}'}; "
-                    f"Unloaded keys in model: {bad_unloaded or '{}'}"
-                )
-        return PreparedHFParams(load_plans, loaded_keys, unloaded_keys, missing_keys, head_load)
-
-    def materialize_prepared_hf(
-        self,
-        prepared: PreparedHFParams,
-        *,
-        device: torch.device | str = DEVICE,
-    ) -> tuple[set[str], set[str], set[str]]:
-        """Materialize prepared CPU tensors into this rank's runtime
-        parameters."""
-        materialize_device = torch.device(device)
-
-        @torch.no_grad()
-        def _materialize_module(module: nn.Module, module_prefix: str) -> None:
-            if self._has_meta_param(module):
-                module.to_empty(device=materialize_device, recurse=False)
-            for name, param in chain(
-                module.named_parameters(recurse=False, prefix=module_prefix),
-                module.named_buffers(recurse=False, prefix=module_prefix),
-            ):
-                name = self._clean_param_name(name)
-                if name not in prepared.load_plans:
-                    continue
-                load_plan, loaded_tensors = prepared.load_plans[name]
-                local_tensor = param._local_tensor if isinstance(param, DTensor) else param
-                load_plan.load_into(
-                    loaded_tensors,
-                    local_tensor,
-                    canonicalize=self.hf_tensor_to_canonical,
-                )
-            for name, child in module.named_children():
-                prefix = f"{module_prefix}.{name}" if module_prefix else name
-                _materialize_module(child, prefix)  # noqa: F821
-
-        try:
-            if materialize_device.type == "cpu":
-                _materialize_module(self, "")
-                torch.cpu.synchronize()
+            table_key = self.load_spec_mapping["longcat_ngram.table.weight"].global_hf_keys[0]
+            if warm_ngram:
+                for name, spec in self.load_spec_mapping.items():
+                    if name.startswith("longcat_ngram."):
+                        expected_hf_keys.difference_update(spec.global_hf_keys)
             else:
-                with profile_time_and_memory("[HF loading cost]"):
-                    _materialize_module(self, "")
-                    torch.accelerator.synchronize()
-                    torch.cpu.synchronize()
-        finally:
-            # Prepared tensors can be large, so do not leave them reachable through a recursive closure cycle.
-            del _materialize_module
-        return self._finish_head_load(
-            prepared.head_load,
-            prepared.loaded_keys,
-            prepared.unloaded_keys,
-            prepared.missing_keys,
-        )
+                required_small_keys = {
+                    key
+                    for name, spec in self.load_spec_mapping.items()
+                    if name.startswith("longcat_ngram.") and name != "longcat_ngram.table.weight"
+                    for key in spec.global_hf_keys
+                }
+                if missing_ngram := required_small_keys - matched_hf_keys:
+                    raise ValueError(f"Incomplete LongCat checkpoint: {missing_ngram}")
+                expected_hf_keys.discard(table_key)
+                expected_hf_keys.update(name for _, _, name in table_chunk_keys(matched_hf_keys, table_key))
 
-    def _load_params(
-        self,
-        checkpoint_loader: HFCheckpointLoader,
-        strict: bool = True,
-        head_load: HeadLoadPlan | None = None,
-        load_device: torch.device | str | None = None,
-    ) -> tuple:
-        materialize_device = torch.device(DEVICE if load_device is None else load_device)
-        # The load spec (with hf_key_mapping applied) is the single source of truth
-        # for the expected HF key set; strict checks and the copy loop below share it.
-        present_hf_keys: set[str] = set(checkpoint_loader.weight_map)
-        expected_hf_keys: set[str] = {key for spec in self.load_spec_mapping.values() for key in spec.global_hf_keys}
-        expected_keys = set(self.state_dict())
-        if head_load is None:
-            head_load = self._prepare_head_load(checkpoint_loader)
-        allowed_missing = head_load.allowed_missing
-        allowed_extra = head_load.allowed_extra
-
-        if strict:
-            _missing_keys = expected_hf_keys - present_hf_keys - allowed_missing
-            _unexpected_keys = present_hf_keys - expected_hf_keys - allowed_extra
-            if _missing_keys or _unexpected_keys:
-                raise RuntimeError(
-                    f"Missing keys in checkpoint: {_missing_keys or '{}'}. Unexpected keys: {_unexpected_keys or '{}'}."
-                )
+        if strict and matched_hf_keys != expected_hf_keys:
+            _missing_keys = expected_hf_keys - matched_hf_keys
+            if _missing_keys:
+                raise RuntimeError(f"Missing keys in checkpoint: {_missing_keys}. ")
+            unexpected_keys = matched_hf_keys - expected_hf_keys
+            if unexpected_keys:
+                raise RuntimeError(f"Unexpected keys in checkpoint: {unexpected_keys}. ")
 
         missing_keys: set[str] = set()
         loaded_keys: set[str] = set()
@@ -2314,7 +2017,7 @@ class BaseModel(nn.Module):
         @torch.no_grad  # type: ignore
         def _load_params_from_module(module: nn.Module, module_prefix: str):
             if self._has_meta_param(module):
-                module.to_empty(device=materialize_device, recurse=False)
+                module.to_empty(device=DEVICE, recurse=False)
 
             for name, param in chain(
                 module.named_parameters(recurse=False, prefix=module_prefix),
@@ -2324,6 +2027,21 @@ class BaseModel(nn.Module):
                 # transversed by `named_parameters` and `named_buffers`.
                 name = self._clean_param_name(name)
                 if name not in expected_keys:
+                    continue
+                if warm_ngram and name.startswith("longcat_ngram."):
+                    continue
+                if name == "longcat_ngram.table.weight" and table_key is not None:
+                    if not isinstance(module, NgramTable):
+                        raise TypeError("LongCat table checkpoint target must be NgramTable")
+
+                    def load_required_tensor(key: str) -> torch.Tensor:
+                        tensor = checkpoint_loader.load(key)
+                        if tensor is None:
+                            raise ValueError(f"Missing LongCat table chunk: {key}")
+                        return tensor
+
+                    load_table_chunks(module, table_key, checkpoint_loader.weight_map, load_required_tensor)
+                    loaded_keys.add(name)
                     continue
                 load_spec = self.load_spec_mapping.get(name)
                 if load_spec is None:
@@ -2337,37 +2055,20 @@ class BaseModel(nn.Module):
 
             for name, child in module.named_children():
                 _prefix = f"{module_prefix}.{name}" if module_prefix else name
-                _load_params_from_module(child, _prefix)  # type: ignore  # noqa: F821
+                _load_params_from_module(child, _prefix)  # type: ignore
 
-        try:
-            if materialize_device.type == "cpu":
-                _load_params_from_module(self, "")  # type: ignore
-                torch.cpu.synchronize()
-            else:
-                with profile_time_and_memory("[HF loading cost]"):
-                    _load_params_from_module(self, "")  # type: ignore
-                    torch.accelerator.synchronize()
-                    torch.cpu.synchronize()
-        finally:
-            # Break the recursive closure cycle so it does not retain the loader or model until cyclic GC.
-            del _load_params_from_module
+        with profile_time_and_memory("[HF loading cost]"):
+            _load_params_from_module(self, "")  # type: ignore
+            torch.accelerator.synchronize()
+            torch.cpu.synchronize()
+
+        if missing_keys and strict:
+            raise RuntimeError(f"Internal error, Missing keys in checkpoint: {missing_keys}")
 
         unloaded_keys = expected_keys - loaded_keys
-        if strict:
-            # Only value-head keys that will be randomly initialized are exempt;
-            # backbone gaps stay strict errors, and unloaded params are not
-            # marked loaded prematurely.
-            bad_missing = missing_keys - allowed_missing
-            bad_unloaded = {
-                name
-                for name in unloaded_keys
-                if not set(self.load_spec_mapping[name].global_hf_keys) <= allowed_missing
-            }
-            if bad_missing or bad_unloaded:
-                raise RuntimeError(
-                    f"Internal error, Missing keys in checkpoint: {bad_missing or '{}'}; "
-                    f"Unloaded keys in model: {bad_unloaded or '{}'}"
-                )
+        required_unloaded = {key for key in unloaded_keys if not (warm_ngram and key.startswith("longcat_ngram."))}
+        if required_unloaded and strict:
+            raise RuntimeError(f"Internal error, Unloaded keys in model: {unloaded_keys}")
 
         return loaded_keys, unloaded_keys, missing_keys
 
@@ -2411,8 +2112,6 @@ class BaseModel(nn.Module):
         loaded_tensors: list[torch.Tensor] = []
         missing_keys: list[str] = []
         for hf_key in hf_keys:
-            if device.type == "cpu" and checkpoint_loader.is_key_exist(hf_key + "_scale_inv"):
-                raise NotImplementedError("Loading FP8 checkpoint tensors directly to CPU is not supported")
             tensor = self._read_hf_tensor(hf_key, checkpoint_loader)
             if tensor is None:
                 missing_keys.append(hf_key)
@@ -2499,24 +2198,18 @@ class BaseModel(nn.Module):
                 f"_to_device_dtype only accepts floating point or complex dtypes, but got desired dtype={dtype}"
             )
 
-        # `Module._apply()` only passes the tensor itself into `fn`, so the exempt buffers are collected
-        # by identity beforehand. A single `_to_device_dtype` call on a Compose model recurses into the
-        # sub-models, so each nested model's own policy contributes its declared buffers.
-        buffer_ids = {
-            id(buffer)
-            for model in self.modules()
-            if isinstance(model, BaseModel)
-            for name, buffer in model.named_buffers()
-            if model.precision.keeps_buffer(model._clean_param_name(name))
-        }
+        buffer_ids = set()
         if skip_buffers_dtype:
-            buffer_ids |= {
+            # `Module._apply()` only passes the tensor itself into `fn`, so we
+            # detect buffers by identity and let `_apply()` keep handling the
+            # recursion for us.
+            buffer_ids = {
                 id(buffer) for module in self.modules() for buffer in module._buffers.values() if buffer is not None
             }
 
         def _convert_tensor(tensor: torch.Tensor) -> torch.Tensor:
             try:
-                if id(tensor) in buffer_ids:
+                if skip_buffers_dtype and id(tensor) in buffer_ids:
                     if device is None:
                         return tensor
                     return tensor.to(device=device, non_blocking=non_blocking)
@@ -2544,15 +2237,11 @@ class BaseModel(nn.Module):
         DEVICE_MODULE.synchronize()
         return
 
-    def _to_empty_meta(self, device: torch.device | str | None = None):
-        materialize_device = self.device if device is None else torch.device(device)
-        if materialize_device.type == "meta":
-            return
+    def _to_empty_meta(self):
         for module in self.modules():
             if self._has_meta_param(module):
-                module.to_empty(device=materialize_device, recurse=False)
-        if materialize_device.type != "cpu" and hasattr(DEVICE_MODULE, "synchronize"):
-            DEVICE_MODULE.synchronize()
+                module.to_empty(device=self.device, recurse=False)
+        DEVICE_MODULE.synchronize()
         return
 
     def _wait_save_task(self, tasks: list[Future]):
@@ -2570,14 +2259,14 @@ class BaseModel(nn.Module):
             return
 
     def _compile_overwrite(self, func_name: str, compile_options: TorchCompileOption | None = None):
-        """Overwrite a function in a module with a new function.
+        """Enable compilation without leaking module methods to other model
+        instances.
 
         Args:
-            func_name (str): The name of the function to overwrite.
-            new_func (FunctionType): The new function to use.
-            module: The module containing the function to overwrite.
+            func_name (str): The name of the function to compile.
+            compile_options (TorchCompileOption | None): Options passed to ``torch.compile``.
         """
-        compiled_function = cast(FunctionType | MaybeCompile, pydoc.locate(func_name))
+        compiled_function = cast(FunctionType | MaybeCompile, resolve_dotted_target(func_name))
 
         if compile_options is None:
             compile_options = {}
@@ -2611,7 +2300,23 @@ class BaseModel(nn.Module):
                 cls = getattr(import_module(module_name), class_name)
 
                 if not is_compiled_function(compiled_function):
-                    setattr(cls, method_name, torch.compile(compiled_function, **compile_options))
+                    if issubclass(cls, nn.Module):
+                        for module in self.modules():
+                            if getattr(type(module), method_name, None) is compiled_function:
+                                compiled = torch.compile(compiled_function, **compile_options)
+
+                                def compiled_method(self, *args, __compiled=compiled, **kwargs):
+                                    return __compiled(self, *args, **kwargs)
+
+                                if is_compiled_function(compiled):
+                                    setattr(
+                                        compiled_method,
+                                        "get_compiler_config",
+                                        getattr(compiled, "get_compiler_config"),
+                                    )
+                                setattr(module, method_name, compiled_method.__get__(module, type(module)))
+                    else:
+                        setattr(cls, method_name, torch.compile(compiled_function, **compile_options))
 
         full_name = get_function_full_qualname(compiled_function)  # type: ignore[arg-type]
         logger.debug(f"Enabling torch.compile for function {full_name} with options: {compile_options}")
@@ -2657,20 +2362,25 @@ class BaseModel(nn.Module):
     def _maybe_enable_compile(self, compile_cfg: dict[str, TorchCompileOption]):
         if compile_cfg:
             torch._dynamo.config.cache_size_limit = 256
+            # PyTorch 2.12 renamed the per-code-object limit and added an
+            # accumulated limit. Keep the long-context recipe's intended 256
+            # variants instead of falling back to the 2.12 default of 8.
+            if hasattr(torch._dynamo.config, "recompile_limit"):
+                torch._dynamo.config.recompile_limit = 256
+            if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+                torch._dynamo.config.accumulated_recompile_limit = 2048
 
         for target, option in compile_cfg.items():
             self._compile_overwrite(target, option)
 
     def _mark_dynamic(self, seq_ctx: SequenceContext, dim=0):
-        """Packed offsets on GPU and their optional CPU source change shape in
-        each fwd/bwd pass.
+        """`cu_seq_lens_q` and `cu_seq_lens_k` are dynamic shapes in each
+        fwd/bwd pass.
 
         Mark them as dynamic explicitly to avoid recompilation.
         """
         torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_q, dim)
         torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_k, dim)
-        if seq_ctx.cu_seq_lens_q_cpu is not None and seq_ctx.cu_seq_lens_q_cpu is not seq_ctx.cu_seq_lens_q:
-            torch._dynamo.mark_dynamic(seq_ctx.cu_seq_lens_q_cpu, dim)
 
     def _init_world_mesh(self):
         device = DEVICE

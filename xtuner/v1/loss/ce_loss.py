@@ -1,19 +1,22 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from functools import partial
 from typing import Annotated, Any, Literal, Sequence, cast
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from cyclopts import Parameter
+from pydantic import Field
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.nn.functional import all_reduce
 
 from xtuner.v1.utils.device import get_device
+from xtuner.v1.utils.training_metrics import record_logits
 
 # from xtuner.v1.profiler.prober import ProberList
 from .base_loss_ctx import BaseLossConfig, BaseLossContext, BaseLossKwargs
-from .chunk_loss import ChunkLoss
-from .utils import sp_split
+from .chunk_loss import ChunkLoss, linear_with_grad_accumulation
+from .utils import sp_gather, sp_split
 
 
 DEVICE = get_device()
@@ -30,10 +33,18 @@ class CELossConfig(BaseLossConfig):
         chunk_size (int | None): The chunk size for "chunk" mode. Ignored if mode is "eager".
             Defaults to 1024.
         loss_reduction (str): The reduction mode for the loss. Options are "token", "sample", and "square".
+        ce_kernel (str): Cross-entropy backend. The optional "flash_attn" backend requires chunk mode.
+        logits_z_loss_alpha (float): Nonnegative coefficient for squared vocabulary log-partition regularization.
+            Defaults to zero, preserving ordinary cross entropy.
     """
 
     mode: Annotated[Literal["eager", "chunk", "liger"], Parameter(help="loss calculation mode")] = "eager"  # type: ignore
     loss_reduction: Annotated[Literal["token", "sample", "square"], Parameter(help="loss reduction mode")] = "token"
+    ce_kernel: Literal["torch", "flash_attn"] = "torch"
+    chunk_inplace_backward: bool = False
+    logits_z_loss_alpha: Annotated[
+        float, Field(ge=0.0, allow_inf_nan=False), Parameter(help="vocabulary logits z-loss coefficient")
+    ] = 0.0
 
     @property
     def loss_ctx_cls(self) -> type["CELossContext"]:
@@ -44,6 +55,10 @@ class CELossConfig(BaseLossConfig):
         return CELossKwargs
 
     def model_post_init(self, _context: Any) -> None:
+        if self.ce_kernel == "flash_attn" and self.mode != "chunk":
+            raise ValueError("The flash_attn CE backend requires chunk mode")
+        if self.mode == "liger" and self.logits_z_loss_alpha > 0:
+            raise ValueError("Logits z-loss is not supported by the liger backend")
         if self.mode == "liger":
             assert self.loss_reduction == "token", "Currently, cannot use liger kernel with sample or square reduction"
 
@@ -51,76 +66,28 @@ class CELossConfig(BaseLossConfig):
         self,
         data: dict,
         sp_mesh: DeviceMesh | None = None,
-        device: str | torch.device | None = None,
     ) -> "CELossContext | None":
-        """Build CELossContext from full, unsplit data.
-
-        Sample/square weights are computed on the complete samples and only then
-        padded/split, so the returned context is the local shard this rank trains
-        on. The input data is never modified.
+        """Build CELossContext from data dict.
 
         Args:
-            data (dict): Data dict containing ``shifted_labels`` and, for
-                sample/square reduction, ``seq_ctx`` with packed boundaries.
+            data (dict): Data dict containing loss-related fields.
+                Required: shifted_labels
             sp_mesh (DeviceMesh | None): Sequence parallel mesh.
-            device (str | torch.device): Device of the returned context.
 
         Returns:
-            CELossContext | None: Built loss context, or None if ``shifted_labels``
-                is absent.
+            CELossContext | None: Built loss context. Returns None if shifted_labels
+                is not present in data dict.
         """
         if "shifted_labels" not in data:
             return None
-        if device is None:
-            device = DEVICE
+        # Extract required fields from data
         shifted_labels = data["shifted_labels"]
-        loss_weight = self._build_loss_weight(shifted_labels, data.get("seq_ctx"))
-        loss_kwargs = CELossKwargs(shifted_labels=shifted_labels, loss_weight=loss_weight)
+
+        loss_kwargs = CELossKwargs(shifted_labels=shifted_labels).to(DEVICE)
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)
-        return self.loss_ctx_cls(self, loss_kwargs.to(device))
-
-    def _build_loss_weight(self, shifted_labels: torch.Tensor, seq_ctx) -> torch.Tensor:
-        mask = shifted_labels.ne(self.ignore_idx)
-        if self.loss_reduction == "token":
-            return mask.to(torch.float32)
-        if seq_ctx is None:
-            raise ValueError(f"loss_reduction={self.loss_reduction!r} requires packed seq_ctx boundaries")
-        cu_seq_lens = seq_ctx.cu_seq_lens_k
-        cu_seq_lens_cpu = getattr(seq_ctx, "cu_seq_lens_q_cpu", None)
-        if cu_seq_lens_cpu is not None and cu_seq_lens is getattr(seq_ctx, "cu_seq_lens_q", None):
-            cu_seq_lens = cu_seq_lens_cpu
-        boundaries = cu_seq_lens[1:].to(dtype=torch.long, device=shifted_labels.device)
-        num_tokens = boundaries - cu_seq_lens[:-1].to(dtype=torch.long, device=shifted_labels.device)
-        flat_mask = mask[0].int()
-        num_grad_tokens = torch.zeros_like(boundaries)
-        prev_idx = 0
-        for index, boundary in enumerate(boundaries):
-            num_grad_tokens[index] = flat_mask[prev_idx:boundary].sum()
-            prev_idx = int(boundary)
-        if self.loss_reduction == "sample":
-            per_sample = 1.0 / num_grad_tokens
-        elif self.loss_reduction == "square":
-            per_sample = 1.0 / torch.sqrt(num_grad_tokens.float())
-        else:
-            raise NotImplementedError(self.loss_reduction)
-        loss_weight = per_sample.repeat_interleave(num_tokens).unsqueeze(0)
-        loss_weight = loss_weight.to(shifted_labels.device)
-        if loss_weight.shape[1] < shifted_labels.shape[1]:
-            # Sequence-parallel padding beyond the last packed boundary.
-            pad = torch.zeros(
-                (1, shifted_labels.shape[1] - loss_weight.shape[1]),
-                dtype=loss_weight.dtype,
-                device=loss_weight.device,
-            )
-            loss_weight = torch.cat([loss_weight, pad], dim=1)
-        loss_weight = loss_weight[:, : shifted_labels.shape[1]]
-        loss_weight = loss_weight.masked_fill(~mask, 0.0)
-        if torch.isnan(loss_weight).any() or torch.isinf(loss_weight).any():
-            raise AssertionError(
-                "loss_weight contains NaN or Inf values. Please filter out samples with no valid tokens."
-            )
-        return loss_weight
+        loss_ctx = self.loss_ctx_cls(self, loss_kwargs)
+        return loss_ctx
 
 
 class CELossKwargs(BaseLossKwargs):
@@ -136,14 +103,10 @@ class CELossKwargs(BaseLossKwargs):
 
     def sp_split(self, sp_mesh: DeviceMesh) -> "CELossKwargs":
         self.shifted_labels = sp_split(self.shifted_labels, sp_mesh=sp_mesh, split_dim=1, padding_value=-100)
-        if self.loss_weight is not None:
-            self.loss_weight = sp_split(self.loss_weight, sp_mesh=sp_mesh, split_dim=1, padding_value=0.0)
         return self
 
     def to(self, device: torch.device | str) -> "CELossKwargs":
         self.shifted_labels = self.shifted_labels.to(device)
-        if self.loss_weight is not None:
-            self.loss_weight = self.loss_weight.to(device)
         return self
 
 
@@ -162,11 +125,12 @@ class LMHeadLossContext(BaseLossContext):
         super().__init__(loss_cfg, loss_kwargs)
 
         if loss_cfg.mode == "liger":
-            from liger_kernel.transformers.fused_linear_cross_entropy import (
-                LigerFusedLinearCrossEntropyLoss,
-            )
+            # Device-dispatched FLCE: NPU uses the in-package implementation
+            # (xtuner.v1.loss.get_flce_loss_cls), CUDA uses liger_kernel's
+            # stock class. reduction stays 'sum' on both devices.
+            from xtuner.v1.loss import get_flce_loss_cls
 
-            self.liger_loss_fct = LigerFusedLinearCrossEntropyLoss(
+            self.liger_loss_fct = get_flce_loss_cls()(
                 reduction="sum",
                 accum_dtype=torch.float32,
             )
@@ -179,31 +143,52 @@ class LMHeadLossContext(BaseLossContext):
         cu_seq_lens_list: Sequence[torch.IntTensor] | None = None,
         sp_mesh: DeviceMesh | None = None,
     ) -> list["CELossContext"]:
-        """Calibrate one optimizer step's contexts with their full-token
-        weights.
-
-        Weights were computed on complete samples by ``CELossConfig.build``; this
-        step only sums them across the step's microbatches and ranks.
-
-        Args:
-            loss_ctx_list (list[CELossContext]): Contexts of one optimizer step.
-            cu_seq_lens_list (Sequence[torch.IntTensor] | None): Unused; kept for
-                the shared build protocol.
-            sp_mesh (DeviceMesh | None): Unused; kept for the shared build protocol.
-
-        Returns:
-            list[CELossContext]: The same contexts with calibrated weights.
-        """
-        del cu_seq_lens_list, sp_mesh
         assert len(loss_ctx_list) > 0, "loss_ctx_list can not be empty"
+        loss_cfg = loss_ctx_list[0].loss_cfg
 
         loss_weight_list: list[torch.Tensor] = []
-        for loss_ctx in loss_ctx_list:
-            loss_weight = loss_ctx.loss_kwargs.loss_weight
-            assert loss_weight is not None, "loss_weight must be built before batch calibration"
+        for i, loss_ctx in enumerate(loss_ctx_list):
+            shifted_labels = loss_ctx.loss_kwargs.shifted_labels
+            if loss_cfg.loss_reduction == "token":
+                loss_weight = torch.ones_like(shifted_labels, dtype=torch.float32)
+            else:
+                assert cu_seq_lens_list is not None, "cu_seq_lens_list must be provided for sample or square reduction"
+                cu_seq_lens = cu_seq_lens_list[i].to(shifted_labels.device)
+                boundaries = cu_seq_lens[1:]
+                num_tokens = cu_seq_lens[1:] - cu_seq_lens[:-1]
+
+                if sp_mesh is not None:
+                    # gather shifted_labels from different sp ranks to compute the correct loss weight
+                    shifted_labels = sp_gather(shifted_labels, sp_mesh=sp_mesh, dim=1)
+
+                mask = (shifted_labels != loss_cfg.ignore_idx).int()
+                num_grad_tokens = torch.zeros_like(boundaries, dtype=torch.int32)
+                prev_idx = 0
+                for j, boundary in enumerate(boundaries):
+                    num_grad_tokens[j] = mask[0, prev_idx:boundary].sum()
+                    prev_idx = boundary
+                if loss_cfg.loss_reduction == "sample":
+                    loss_weight = 1.0 / num_grad_tokens
+                elif loss_cfg.loss_reduction == "square":
+                    loss_weight = 1.0 / torch.sqrt(num_grad_tokens.float())
+                else:
+                    raise NotImplementedError(loss_cfg.loss_reduction)
+                loss_weight = loss_weight.repeat_interleave(num_tokens).unsqueeze(0)
+
+                if sp_mesh is not None:
+                    loss_weight = sp_split(loss_weight, sp_mesh=sp_mesh, split_dim=1, padding_value=0.0)
+                    shifted_labels = sp_split(shifted_labels, sp_mesh=sp_mesh, split_dim=1, padding_value=-100)
+
+            loss_weight[shifted_labels == loss_cfg.ignore_idx] = 0.0
+            if torch.isnan(loss_weight).any() or torch.isinf(loss_weight).any():
+                raise AssertionError(
+                    "loss_weight contains NaN or Inf values. Please filter out samples with no valid tokens."
+                )
+            loss_ctx.loss_kwargs.loss_weight = loss_weight
             loss_weight_list.append(loss_weight)
 
-        rank_denominator = sum(weight.sum() for weight in loss_weight_list)
+        # Compute the denominator used in the global calibration of the loss
+        rank_denominator = sum(loss_weight.sum() for loss_weight in loss_weight_list)
         rank_denominator = cast(torch.Tensor, rank_denominator)
         global_denominator = rank_denominator
         if dist.is_initialized():
@@ -221,9 +206,49 @@ class LMHeadLossContext(BaseLossContext):
         head_weight: torch.Tensor,
         head_bias: torch.Tensor | None,
         loss_kwargs: CELossKwargs,
+        valid_vocab_size: int | None = None,
+        grad_weight_buffer: torch.Tensor | None = None,
+        inplace_backward: bool = False,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, dict[str, Any]]]:
         # We do linear forward here to simplify the implementation of chunk loss (saving memory).
-        logits = F.linear(hidden_states, head_weight, head_bias)
+        if grad_weight_buffer is None:
+            logits = F.linear(hidden_states, head_weight, head_bias)
+        else:
+            logits = linear_with_grad_accumulation(hidden_states, head_weight, grad_weight_buffer)
+        physical_vocab_size = logits.size(-1)
+        if valid_vocab_size is None:
+            valid_vocab_size = physical_vocab_size
+        if not 0 < valid_vocab_size <= physical_vocab_size:
+            raise ValueError("valid_vocab_size must be positive and no larger than the physical vocabulary")
+        if valid_vocab_size < physical_vocab_size:
+            # Keep the aligned physical GEMM shape, then exclude padded rows
+            # before the dtype conversion makes the logical logits contiguous.
+            # This preserves the exact logical softmax and gives padded rows a
+            # gradient of zero without copying the BF16 tensor separately.
+            logits = logits[..., :valid_vocab_size]
+        record_logits(logits, loss_kwargs.loss_weight, self.loss_cfg.logits_z_loss_alpha)
+        if self.loss_cfg.ce_kernel == "flash_attn":
+            from flash_attn.ops.triton.cross_entropy import cross_entropy_loss
+
+            if not logits.is_cuda:
+                raise ValueError("The flash_attn CE backend requires CUDA logits")
+            assert loss_kwargs.loss_weight is not None, "loss_weight can not be None"
+            labels = loss_kwargs.shifted_labels.flatten()
+            weight = loss_kwargs.loss_weight.flatten().masked_fill(labels == self.loss_cfg.ignore_idx, 0)
+            losses, z_losses = cross_entropy_loss(
+                logits.reshape(-1, valid_vocab_size),
+                labels,
+                lse_square_scale=self.loss_cfg.logits_z_loss_alpha,
+                ignore_index=self.loss_cfg.ignore_idx,
+                inplace_backward=inplace_backward,
+            )
+            loss = (losses * weight).sum()
+            extra_info: dict[str, Any] = {}
+            if self.loss_cfg.logits_z_loss_alpha > 0:
+                z_loss = (z_losses * weight).sum().detach()
+                extra_info = {"local_ce_loss": loss.detach() - z_loss, "local_logits_z_loss": z_loss}
+            return loss, (logits, extra_info)
+
         logits = logits.float()  # (bs, seq_len, vocab_size)
 
         shifted_labels = loss_kwargs.shifted_labels  # (bs, seq_len)
@@ -234,15 +259,22 @@ class LMHeadLossContext(BaseLossContext):
         shifted_labels = shifted_labels.flatten()
         loss_weight = loss_weight.flatten()
 
-        rank_grad_tokens = (shifted_labels != self.loss_cfg.ignore_idx).sum()
-        if rank_grad_tokens == 0:
-            loss = logits.sum() * 0
-        else:
-            loss = F.cross_entropy(logits, shifted_labels, reduction="none", ignore_index=self.loss_cfg.ignore_idx)
-            # Step 2.b in the loss calculation: sum the loss over all tokens
-            loss = (loss * loss_weight).sum()
+        # ``reduction="none"`` already returns zero for ignored targets, even
+        # when an entire chunk is ignored. Avoid checking the number of valid
+        # targets in Python because converting that CUDA scalar to ``bool``
+        # synchronizes every loss chunk with the host.
+        loss = F.cross_entropy(logits, shifted_labels, reduction="none", ignore_index=self.loss_cfg.ignore_idx)
+        # Step 2.b in the loss calculation: sum the loss over all tokens
+        loss = (loss * loss_weight).sum()
 
-        return loss, (logits, {})
+        extra_info = {}
+        if self.loss_cfg.logits_z_loss_alpha > 0:
+            z_weight = loss_weight.masked_fill(shifted_labels == self.loss_cfg.ignore_idx, 0)
+            z_loss = torch.logsumexp(logits, dim=-1).square().mul(z_weight).sum()
+            z_loss = z_loss * self.loss_cfg.logits_z_loss_alpha
+            extra_info = {"local_ce_loss": loss.detach(), "local_logits_z_loss": z_loss.detach()}
+            loss = loss + z_loss
+        return loss, (logits, extra_info)
 
     def eager_mode(
         self,
@@ -250,8 +282,15 @@ class LMHeadLossContext(BaseLossContext):
         head_weight: torch.Tensor,
         head_bias: torch.Tensor | None,
         loss_kwargs: CELossKwargs,
+        valid_vocab_size: int | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, dict[str, Any]]]:
-        return self.loss_fn(hidden_states, head_weight, head_bias, loss_kwargs)
+        return self.loss_fn(
+            hidden_states,
+            head_weight,
+            head_bias,
+            loss_kwargs,
+            valid_vocab_size=valid_vocab_size,
+        )
 
     def chunk_mode(
         self,
@@ -259,17 +298,41 @@ class LMHeadLossContext(BaseLossContext):
         head_weight: torch.Tensor,
         head_bias: torch.Tensor | None,
         loss_kwargs: CELossKwargs,
+        valid_vocab_size: int | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, dict[str, Any]]]:
         if self.loss_cfg.mode == "chunk":
             assert self.loss_cfg.chunk_size is not None, "chunk_size must be set in chunk mode"
 
+            expected_length = hidden_states.shape[1]
+            label_length = loss_kwargs.shifted_labels.shape[1]
+            if label_length != expected_length:
+                raise ValueError(f"LM loss labels ({label_length}) must match hidden states ({expected_length})")
             chunks = loss_kwargs.chunk(self.loss_cfg.chunk_size)
+            loss_forward = partial(self.loss_fn, valid_vocab_size=valid_vocab_size)
+            # ChunkLoss discards logits after this backward. Direct loss_fn and eager
+            # callers can still observe their logits and always retain their storage.
+            if (
+                self.loss_cfg.chunk_inplace_backward
+                and self.loss_cfg.logits_z_loss_alpha == 0
+                and type(self).loss_fn is LMHeadLossContext.loss_fn
+            ):
+                loss_forward = partial(loss_forward, inplace_backward=True)
+            # Subclasses with another loss_fn retain the original callable contract.
+            accumulate_forward = loss_forward if type(self).loss_fn is LMHeadLossContext.loss_fn else None
             loss, extra_info = ChunkLoss.apply(
-                hidden_states, head_weight, head_bias, self.loss_fn, chunks, self.loss_cfg.chunk_size
+                hidden_states,
+                head_weight,
+                head_bias,
+                loss_forward,
+                chunks,
+                self.loss_cfg.chunk_size,
+                accumulate_forward,
             )
             return loss, (None, extra_info)
         else:
             assert self.liger_loss_fct is not None, "liger_loss_fct must be initialized in liger mode"
+            if valid_vocab_size is not None and valid_vocab_size < head_weight.size(0):
+                raise NotImplementedError("Padded LM heads are not supported by the liger CE loss")
             shifted_labels = loss_kwargs.shifted_labels  # (bs, seq_len)
             loss_weight = loss_kwargs.loss_weight  # (bs, seq_len)
             assert loss_weight is not None, "loss_weight can not be None"
@@ -282,7 +345,10 @@ class LMHeadLossContext(BaseLossContext):
             loss = self.liger_loss_fct(head_weight, hidden_states, shifted_labels)
             # ProberList.record_tensor(loss, "[lm_head.ce_loss][before calibration]loss")
             mask = loss_weight != 0
-            w = loss_weight.sum() / mask.sum()  # w equals to 1/global_denominator
+            # w equals to 1/global_denominator on normal shards. clamp(min=1)
+            # guards the all-padding SP-shard where mask.sum()==0 would give
+            # 0/0=nan (loss is finite 0 there -> w=0 -> loss*0=0). no-op n_valid>0.
+            w = loss_weight.sum() / mask.sum().clamp(min=1)
             loss = loss * w
             return loss, (None, {})
 
@@ -295,6 +361,7 @@ class LMHeadLossContext(BaseLossContext):
         hidden_states: torch.Tensor,
         head_weight: torch.Tensor,
         head_bias: torch.Tensor | None = None,
+        valid_vocab_size: int | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor | None, dict[str, Any]]]:
         from xtuner.v1.model.utils.misc import ModelForwardExtraLogInfo
 
@@ -303,9 +370,21 @@ class LMHeadLossContext(BaseLossContext):
             raise NotImplementedError("Loss does not support head_bias yet.")
 
         if self.loss_cfg.mode == "eager":
-            loss, (logits, extra_info) = self.eager_mode(hidden_states, head_weight, head_bias, self.loss_kwargs)
+            loss, (logits, extra_info) = self.eager_mode(
+                hidden_states,
+                head_weight,
+                head_bias,
+                self.loss_kwargs,
+                valid_vocab_size=valid_vocab_size,
+            )
         else:
-            loss, (logits, extra_info) = self.chunk_mode(hidden_states, head_weight, head_bias, self.loss_kwargs)
+            loss, (logits, extra_info) = self.chunk_mode(
+                hidden_states,
+                head_weight,
+                head_bias,
+                self.loss_kwargs,
+                valid_vocab_size=valid_vocab_size,
+            )
 
         # TODO: yanhuida, should be removed
         if not isinstance(extra_info, ModelForwardExtraLogInfo):
@@ -314,7 +393,18 @@ class LMHeadLossContext(BaseLossContext):
         extra_info["local_base_loss"] = loss.detach().clone()
 
         # Step 2.c in the loss calculation: reduce the loss over all ranks using all_reduce with autograd support
-        if dist.is_initialized():
+        if self.loss_cfg.logits_z_loss_alpha > 0:
+            # Chunk statistics are detached. Pack them with the existing loss
+            # reduction so enabling the objective adds no reporting collective.
+            local_ce_loss = extra_info.pop("local_ce_loss").float().sum()
+            local_z_loss = extra_info.pop("local_logits_z_loss").float().sum()
+            statistics = torch.stack((loss, local_ce_loss, local_z_loss))
+            if dist.is_initialized():
+                statistics = all_reduce(statistics, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
+            loss = statistics[0]
+            extra_info["reduced_ce_loss"] = statistics[1].detach()
+            extra_info["reduced_logits_z_loss"] = statistics[2].detach()
+        elif dist.is_initialized():
             loss = all_reduce(loss, op=dist.ReduceOp.SUM, group=dist.group.WORLD)
 
         return loss, (logits, extra_info)
