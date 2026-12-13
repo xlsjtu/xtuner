@@ -58,7 +58,13 @@ def run(trainer: Trainer) -> None:
     plan_path = os.environ.get("XTUNER_COMPILE_WARMUP_PLAN")
     if not plan_path:
         return
-    plan, plan_sha = read_plan(plan_path)
+    try:
+        plan, plan_sha = read_plan(plan_path)
+    except (ValueError, OSError) as e:
+        # Warmup is a pure optimization: a missing file or a plan whose
+        # dataset manifest no longer matches must not kill the run.
+        print(f"[XTuner] compile warmup skipped: {e}", flush=True)
+        return
     import numpy as np
     import torch
     import torch.distributed as dist
