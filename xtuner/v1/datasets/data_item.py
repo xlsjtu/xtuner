@@ -4,6 +4,7 @@ from typing_extensions import NotRequired, TypedDict
 
 class CacheItem(TypedDict):
     num_tokens: int
+    original_num_tokens: NotRequired[int]
     num_img_tokens: NotRequired[list[int]]
     proxy_attn_flops: NotRequired[float]
 
@@ -31,6 +32,14 @@ class OmniDataItem(BaseMLLMDataItem, total=False):
     pixel_values: torch.Tensor
     image_grid_thw: torch.Tensor
     position_ids: torch.Tensor
+
+
+class Glm53VLDataItem(BaseMLLMDataItem, total=False):
+    pixel_values: torch.Tensor
+    image_grid_thw: torch.Tensor
+    pixel_values_videos: torch.Tensor
+    video_grid_thw: torch.Tensor
+    mm_token_type_ids: torch.Tensor  # 0=text, 1=image, 2=video
 
 
 class LongTextDataItem(DataItem):
