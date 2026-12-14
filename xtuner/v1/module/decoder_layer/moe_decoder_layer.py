@@ -93,7 +93,7 @@ class MoEActFnProtocol(Protocol):
 
 class MoEActFnConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    act_type: Literal["clipped_swiglu", "swiglu", "situ"] = "swiglu"
+    act_type: Literal["clipped_swiglu", "clamped_swiglu", "swiglu", "situ"] = "swiglu"
 
     clip_alpha: float | None = None
     clip_limit: float | None = None

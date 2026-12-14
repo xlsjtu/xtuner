@@ -19,6 +19,20 @@ def npu_swiglu(fused_x: torch.Tensor, split_dim: int = -1) -> torch.Tensor:
     return torch_npu.npu_swiglu(fused_x, dim=split_dim)
 
 
+def native_clamped_swiglu(fused_x: torch.Tensor, split_dim=-1, limit=10.0) -> torch.Tensor:
+    """GLM-5.3-Flash's clamped SwiGLU: ``silu(clamp_max(gate, limit)) *
+    clamp(up, -limit, limit)``.
+
+    Distinct from :func:`native_clipped_swiglu` (GPT-OSS's ``(up+1) * gate * sigmoid(alpha*gate)``)
+    -- same activation family, different formula, so this is a separate function rather than a
+    parameterization of the existing one.
+    """
+    gate, up = torch.chunk(fused_x, 2, dim=split_dim)
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    return F.silu(gate) * up
+
+
 def native_clipped_swiglu(fused_x: torch.Tensor, split_dim=-1, alpha=1.702, limit=7) -> torch.Tensor:
     gate, up = torch.chunk(fused_x, 2, dim=split_dim)
     gate = gate.clamp(min=None, max=limit)
@@ -100,6 +114,7 @@ def get_mlp_act_fn(
 act_fn_type_map_cuda = {
     "swiglu": native_swiglu,
     "clipped_swiglu": native_clipped_swiglu,
+    "clamped_swiglu": native_clamped_swiglu,
     "gelu": native_gelu,
     "gelu_pytorch_tanh": partial(native_gelu, approximate="tanh"),
     "silu": native_silu,
