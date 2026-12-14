@@ -13,6 +13,7 @@ from .compose.internvl import (
 )
 from .compose.qwen3_5 import Qwen3_5_VLDense4BConfig, Qwen3_5_VLMoE35BA3Config
 from .compose.qwen3_vl import (
+    Qwen3VLDense2BConfig,
     Qwen3VLDense4BConfig,
     Qwen3VLDense8BConfig,
     Qwen3VLMoE30BA3Config,
@@ -32,6 +33,7 @@ from .dense.qwen3 import Qwen3Dense0P6BConfig, Qwen3Dense4BConfig, Qwen3Dense8BC
 from .dense.qwen3_5_text import Qwen3_5_VLTextDense2BConfig, Qwen3_5_VLTextDense9BConfig
 from .moe.deepseek_v3 import DeepSeekV3Config
 from .moe.glm52 import Glm52MoEConfig
+from .moe.glm53 import Glm53TextMoEConfig
 from .moe.gpt_oss import GptOss21BA3P6Config, GptOss117BA5P8Config, GptOssConfig
 from .moe.kimi_linear import KimiLinearConfig, KimiLinearK3TextConfig, KimiLinearTinyConfig
 from .moe.moe import BalancingLossConfig, MoE, MoEConfig, MoEModelOutputs, ZLossConfig
@@ -91,6 +93,10 @@ def get_model_config_from_hf(model_path: Path):
         return DeepSeekV3Config.from_hf(model_path)
     elif cfg.model_type == "glm_moe_dsa":
         return Glm52MoEConfig.from_hf(model_path)
+    elif cfg.model_type == "glm5_next":
+        # VL compose builds the vision/projector halves via Glm53BaseConfig; this dispatch
+        # covers the text-only SFT path (Glm53TextMoEConfig.from_hf reads nested text_config).
+        return Glm53TextMoEConfig.from_hf(model_path)
     elif cfg.model_type in {"conceptlm_v22_vq", "ncp_olmo3"}:
         return ConceptLMV22VQConfig.from_hf(model_path)
     elif cfg.model_type in ("kimi_linear", "kimi_k3"):
@@ -107,7 +113,9 @@ __all__ = [
     "Qwen3Dense8BConfig",
     "Qwen3MoEConfig",
     "Qwen3MoE30BA3Config",
+    "Qwen3VLDense2BConfig",
     "Glm52MoEConfig",
+    "Glm53TextMoEConfig",
     "InternS1Config",
     "InternS1MiniConfig",
     "InternS1BaseConfig",

@@ -1,4 +1,5 @@
 from .base_mllm_tokenize_fn import OSSLoaderConfig
+from .glm53_vl_tokenize_fn import Glm53VLTokenizeFnConfig, Glm53VLTokenizeFunction
 
 
 def __getattr__(name: str):
@@ -19,4 +20,6 @@ __all__ = [
     "Qwen3VLTokenizeFnConfig",
     "Qwen3VLTokenizeFunction",
     "OSSLoaderConfig",
+    "Glm53VLTokenizeFnConfig",
+    "Glm53VLTokenizeFunction",
 ]

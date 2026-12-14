@@ -1,5 +1,6 @@
 from .checkpointing import apply_activation_checkpointing, reuse_during_recompute
 from .misc import ModelForwardExtraLogInfo, module_dict_repr
+from checkpointing import is_checkpoint_replay
 
 
 __all__ = [
@@ -7,4 +8,5 @@ __all__ = [
     "reuse_during_recompute",
     "module_dict_repr",
     "ModelForwardExtraLogInfo",
+    "is_checkpoint_replay",
 ]

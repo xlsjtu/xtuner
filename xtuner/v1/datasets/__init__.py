@@ -43,6 +43,7 @@ def __getattr__(name: str):
 
 
 from . import _hardcode_patch  # isort: skip
+from mllm_tokenize_fn import Glm53VLTokenizeFnConfig, Glm53VLTokenizeFunction
 
 
 __all__ = [
@@ -90,4 +91,6 @@ __all__ = [
     "DatasetConfig",
     "OpenaiTokenizeFunctionConfig",
     "OpenaiTokenizeFunction",
+    "Glm53VLTokenizeFnConfig",
+    "Glm53VLTokenizeFunction",
 ]

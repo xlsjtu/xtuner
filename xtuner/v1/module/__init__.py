@@ -34,6 +34,7 @@ from .rope import (
     get_rope_embedding,
 )
 from .router import GreedyRouter, GreedyRouterConfig, NoAuxRouter, NoAuxRouterConfig, RouterResults
+from head import ValueHead
 
 
 # WARN: Optional dependency related module should never be imported here, such as `GroupedLinear`
@@ -76,4 +77,5 @@ __all__ = [
     "EncoderStage",
     "EncoderStageGroup",
     "ResidualRoute",
+    "ValueHead",
 ]
