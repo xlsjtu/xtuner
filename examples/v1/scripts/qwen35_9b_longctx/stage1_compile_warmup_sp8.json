@@ -1,0 +1,16 @@
+{
+  "data": "/mnt/shared-storage-user/linzhouhan/kyyang/xtuner_runs/slowstep_short_20261106/data-v1/stage1",
+  "manifest_sha256": "5490826d4f50059d4b660a4396f25fc79db1b64ccd462b1453220dbe3c28c056",
+  "repetitions": 2,
+  "rows": [
+    0,
+    96,
+    192,
+    256,
+    320
+  ],
+  "schema": "ncp_compile_warmup_v1",
+  "scope": "Independent real packs; normal packed, padded packed and single document; actual trainer GAS and MBS are used.",
+  "sequence_length": 65536,
+  "sp_size": 8
+}

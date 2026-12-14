@@ -1,0 +1,114 @@
+{
+  "status": "historical_pre_padding_mask_fix_not_current_head_acceptance",
+  "evidence_commit": "348f7f899f99a6e8d381ebf66a379e56eae55c8f",
+  "raw_result": "https://github.com/DeepLink-org/xtuner-ncp/blob/348f7f899f99a6e8d381ebf66a379e56eae55c8f/examples/v1/interntrain/obfd-results/COMPARISON_COMPLETE.json",
+  "configuration": "https://github.com/DeepLink-org/xtuner-ncp/blob/348f7f899f99a6e8d381ebf66a379e56eae55c8f/examples/v1/interntrain/obfd-results/configuration.py",
+  "job": "yfliu-it-obfd-pad-ab100-20261124",
+  "topology": {
+    "gpus": 8,
+    "dp": 8,
+    "sp": 1,
+    "context_length": 8192,
+    "global_batch_size": 64
+  },
+  "tgs_definition": "global token count / measured elapsed seconds / 8 GPUs; measured steps 21-100",
+  "arms": {
+    "A": {
+      "packing": "native-pad",
+      "steps": 100,
+      "measured_steps": [
+        21,
+        100
+      ],
+      "tokens": {
+        "slots": 41943040,
+        "nonpadding": 37811888,
+        "targets": 37560600
+      },
+      "window_seconds": 734.788031835109,
+      "tgs_per_gpu": {
+        "slots": 7135.227811081897,
+        "nonpadding": 6432.448264291616,
+        "targets": 6389.699881575649
+      },
+      "median_step_seconds": 8.773413300514221,
+      "p95_step_seconds": 9.286302340030668,
+      "data_wait_seconds": 12.406154781579971,
+      "fixed_probe_ce": {
+        "step": 100,
+        "token_ce": 0.9975195847015648,
+        "tokens": 23580,
+        "samples": 32
+      },
+      "full_checkpoint_restore_passed": true
+    },
+    "B": {
+      "packing": "obfd",
+      "steps": 100,
+      "measured_steps": [
+        21,
+        100
+      ],
+      "tokens": {
+        "slots": 41943040,
+        "nonpadding": 41562120,
+        "targets": 41318835
+      },
+      "window_seconds": 764.2783640827984,
+      "tgs_per_gpu": {
+        "slots": 6859.908963001876,
+        "nonpadding": 6797.6083638515365,
+        "targets": 6757.8183783840095
+      },
+      "median_step_seconds": 8.88676142692566,
+      "p95_step_seconds": 10.048970639705656,
+      "data_wait_seconds": 31.681306898593903,
+      "fixed_probe_ce": {
+        "step": 100,
+        "token_ce": 0.9927128678666423,
+        "tokens": 23580,
+        "samples": 32
+      },
+      "full_checkpoint_restore_passed": true
+    },
+    "Aprime": {
+      "packing": "native-pad",
+      "steps": 100,
+      "measured_steps": [
+        21,
+        100
+      ],
+      "tokens": {
+        "slots": 41943040,
+        "nonpadding": 37811888,
+        "targets": 37560600
+      },
+      "window_seconds": 736.7727336306125,
+      "tgs_per_gpu": {
+        "slots": 7116.007095111318,
+        "nonpadding": 6415.12068003546,
+        "targets": 6372.48745195003
+      },
+      "median_step_seconds": 8.810861945152283,
+      "p95_step_seconds": 9.268298959732054,
+      "data_wait_seconds": 11.949072897434235,
+      "fixed_probe_ce": {
+        "step": 100,
+        "token_ce": 0.9975160104223386,
+        "tokens": 23580,
+        "samples": 32
+      },
+      "full_checkpoint_restore_passed": true
+    }
+  },
+  "aa_mean_absolute_difference": 0.00074981689453125,
+  "aa_max_absolute_difference": 0.002532482147216797,
+  "ab_mean_absolute_step_difference": 0.07209565401077271,
+  "target_tgs_ratio": 1.0576112342724906,
+  "limits": [
+    "Padding was not excluded from QB statistics in this historical run; no post-fix performance claim.",
+    "A/B process different batch membership and supervised token exposure; same-step loss differences do not test quality equivalence.",
+    "One A/A repeat is not an error bound.",
+    "Full source receipts and curves remain in the versioned archive; current correctness is reported separately in PR CI."
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "status": "historical_pre_padding_mask_fix_not_current_head_acceptance",
+  "evidence_commit": "348f7f899f99a6e8d381ebf66a379e56eae55c8f",
+  "source_receipt": "https://github.com/DeepLink-org/xtuner-ncp/blob/348f7f899f99a6e8d381ebf66a379e56eae55c8f/examples/v1/interntrain/obfd-validation.json",
+  "cpu": {
+    "record_tokens": 6899566,
+    "windows": 843,
+    "all_tokens_labels_equal": true,
+    "first_window_seconds_full": 16.040848223492503,
+    "first_window_seconds_lazy": 0.06869123131036758,
+    "proof": "https://github.com/DeepLink-org/xtuner-ncp/blob/348f7f899f99a6e8d381ebf66a379e56eae55c8f/examples/v1/interntrain/obfd-results/lazy-cpu-long-record.json"
+  },
+  "gpu": {
+    "steps": 64,
+    "full_restore": true,
+    "input_hashes_equal_to_full_replay": true,
+    "previous_step62_max_data_time": 17.40056872367859,
+    "new_step62_max_data_time": 0.547008752822876,
+    "max_data_time_after20": 1.9677164554595947,
+    "mean_absolute_loss_difference": 0.00024597346782684326
+  },
+  "limits": [
+    "CPU proves full-record token/label equivalence for the audited tokenizer and record.",
+    "GPU proves all-rank input equivalence and full-state restore for the archived source, not later heads.",
+    "Step-62 wait comparison is matched; aggregate 64-step and 100-step TGS are not directly compared."
+  ]
+}

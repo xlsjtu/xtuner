@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Defaults for the training launchers and their external data dependency.
+export TRAIN_ENV="${TRAIN_ENV:-/mnt/shared-storage-gpfs2/plm-gpfs/weirubin/miniconda3/envs/xtuner-ncp}"
+export DATALOADER_CONFIG="${DATALOADER_CONFIG:-/mnt/shared-storage-gpfs2/plm-gpfs/weirubin/data/ncp-d48-j20-offline-500b/code-formal/examples/v1/ncp_d48_gr_ngram/offline/config.py}"
+export OFFLINE_DATA_MANIFEST="${OFFLINE_DATA_MANIFEST:-/mnt/shared-storage-gpfs2/plm-gpfs/weirubin/data/ncp-d48-j20-offline-500b/manifest.json}"
+export TOKENIZER_PATH="${TOKENIZER_PATH:-/mnt/shared-storage-gpfs2/plm-gpfs/public_data_model/data/dolma3_mix-150B-1025/megatron_qwen35_8192/tokenizer/Qwen3.5-0.8B-Base}"
+export LONGCAT_NGRAM="${LONGCAT_NGRAM:-1}"
+export TRAIN_TOKENS="${TRAIN_TOKENS:-100000000000}"
+export GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-2048}"
+export INTRA_LAYER_MICRO_BATCH="${INTRA_LAYER_MICRO_BATCH:-2}"
+export WARMUP_STEPS="${WARMUP_STEPS:-600}"
+export OPTIMIZER="${OPTIMIZER:-adamw}"
+export MUON_EXTRA_SCALE="${MUON_EXTRA_SCALE:-0.18}"
+export UPDATE_METRICS_INTERVAL="${UPDATE_METRICS_INTERVAL:-1}"
+export SMOKE_TEST="${SMOKE_TEST:-0}"

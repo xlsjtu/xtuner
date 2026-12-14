@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "backend_sha256": "ffb7a28b27dabcc333662fd3e0b0005d9e79a1c22e31453ab5a3017fbd5f25c0",
+  "settings": {
+    "bos_token_id": null,
+    "eos_token_id": 248044,
+    "pad_token_id": 248044,
+    "unk_token_id": null,
+    "add_bos_token": false,
+    "add_eos_token": false,
+    "padding_side": "right",
+    "truncation_side": "right"
+  }
+}

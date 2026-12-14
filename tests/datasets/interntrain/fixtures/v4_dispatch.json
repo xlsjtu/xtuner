@@ -1,0 +1,124 @@
+{
+  "v1": {
+    "format": "messages",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Question?",
+        "loss": false
+      },
+      {
+        "role": "assistant",
+        "loss": true,
+        "segments": [
+          {
+            "type": "reasoning",
+            "text": "Reason through this.",
+            "source_field": "reasoning_content",
+            "loss": false
+          },
+          {
+            "type": "text",
+            "text": "Answer.",
+            "source_field": "content",
+            "loss": true
+          }
+        ]
+      }
+    ]
+  },
+  "v2": {
+    "format": "messages",
+    "training_options": {
+      "tool_protocol": "source_canonical_json_v1"
+    },
+    "messages": [
+      {
+        "role": "system",
+        "loss": false,
+        "segments": [
+          {
+            "type": "text",
+            "text": "Tool serialization for this conversation: use the canonical JSON tool protocol, not legacy function/XML/parameter syntax quoted elsewhere in the source instructions. An assistant tool invocation uses the tool_call boundary markers around one JSON object with id, name, and arguments (an object). A tool-role reply uses the tool_response boundary markers around one JSON object with id, name, content, and is_error. Match each response id to its invocation. Keep native reasoning separate from tool invocations; a tool named think remains a tool, not native reasoning.",
+            "source_field": "v4_tool_protocol"
+          },
+          {
+            "type": "tools_schema",
+            "tools": [
+              {
+                "name": "lookup",
+                "inputSchema": {
+                  "type": "object"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "loss": false,
+        "segments": [
+          {
+            "type": "text",
+            "text": "question"
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "loss": true,
+        "segments": [
+          {
+            "type": "reasoning",
+            "text": "Check lookup.",
+            "loss": false,
+            "source_field": "reasoning_content"
+          },
+          {
+            "type": "tool_call",
+            "tool_call": {
+              "id": "a",
+              "type": "function",
+              "function": {
+                "name": "lookup",
+                "arguments": {
+                  "q": "C"
+                }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "loss": false,
+        "segments": [
+          {
+            "type": "tool_response",
+            "tool_response": {
+              "id": "a",
+              "name": "lookup",
+              "content": {
+                "type": "text",
+                "value": "OBSERVATION"
+              },
+              "is_error": false
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "loss": true,
+        "segments": [
+          {
+            "type": "text",
+            "text": "C",
+            "source_field": "content"
+          }
+        ]
+      }
+    ]
+  }
+}

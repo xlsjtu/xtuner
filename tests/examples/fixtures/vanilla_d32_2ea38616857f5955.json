@@ -1,0 +1,160 @@
+{
+  "source_commit": "9892ab2e62f7a40a150b32433435dbe601d04eeb",
+  "source_wandb_run": "2ea38616857f5955",
+  "model_cfg": {
+    "vocab_size": 248320,
+    "eos_token_id": 248044,
+    "pad_token_id": null,
+    "num_hidden_layers": 32,
+    "hidden_size": 2048,
+    "intermediate_size": 0,
+    "moe_intermediate_size": 512,
+    "n_routed_experts": 128,
+    "n_shared_experts": 1,
+    "num_experts_per_tok": 8,
+    "with_shared_expert_gate": true,
+    "rms_norm_type": "zero_centered",
+    "rms_norm_eps": 1e-06,
+    "tie_word_embeddings": false,
+    "attention": {
+      "num_attention_heads": 16,
+      "num_key_value_heads": 2,
+      "head_dim": 256,
+      "dropout": 0.0,
+      "qkv_bias": false,
+      "qk_norm": true,
+      "rms_norm_eps": 1e-06,
+      "rms_norm_type": "zero_centered",
+      "o_bias": false,
+      "sliding_window": -1,
+      "with_sink": false,
+      "with_gate": true,
+      "attn_impl": "flash_attention"
+    },
+    "linear_attention": {
+      "num_heads": 32,
+      "num_key_heads": 16,
+      "num_value_heads": 32,
+      "head_dim": 128,
+      "conv_kernel_size": 4,
+      "use_full_rank_gate": true,
+      "gate_lower_bound": -5.0,
+      "rms_norm_eps": 1e-06,
+      "rms_norm_type": "zero_centered"
+    },
+    "router": {
+      "scoring_func": "softmax",
+      "router_scaling_factor": 1.0,
+      "norm_topk_prob": true,
+      "use_grouped_router": false,
+      "router_n_groups": null
+    },
+    "router_compute_dtype": "float32",
+    "balancing_loss_cfg": {
+      "balancing_loss_alpha": 0.001,
+      "balancing_loss_global_average": false,
+      "router_scoring_func": "softmax"
+    },
+    "z_loss_cfg": null,
+    "mtp_config": null,
+    "expert_backend": "sonicmoe",
+    "sonicmoe_cfg": {
+      "routing_mode": "general",
+      "rounding_mode": "nearest",
+      "rounding_quantum": 128
+    },
+    "rope_parameters_cfg": {
+      "rope_theta": 10000000.0,
+      "rope_type": "qwen3_vl",
+      "original_max_position_embeddings": null,
+      "factor": null,
+      "beta_fast": null,
+      "beta_slow": null,
+      "short_factor": null,
+      "long_factor": null,
+      "low_freq_factor": null,
+      "high_freq_factor": null,
+      "mscale": null,
+      "mscale_all_dim": null,
+      "truncate": false,
+      "mrope_section": [
+        11,
+        11,
+        10
+      ],
+      "partial_rotary_factor": 0.25,
+      "fope_init_factor": null,
+      "fope_sep_head": null,
+      "num_inv_freq": null
+    },
+    "max_position_embeddings": 262144,
+    "compile_cfg": false,
+    "ep_size": 1,
+    "expert_tp_size": 1,
+    "dispatcher": null,
+    "lm_loss_cfg": {
+      "ignore_idx": -100,
+      "mode": "chunk",
+      "chunk_size": 8192,
+      "ce_kernel": "flash_attn",
+      "loss_reduction": "token",
+      "logits_z_loss_alpha": 1e-05
+    }
+  },
+  "optim_cfg": {
+    "lr": 0.0005,
+    "max_grad_norm": 1.0,
+    "skip_grad_norm_threshold": null,
+    "fused_grad_clip": false,
+    "weight_decay": 0.1,
+    "momentum": 0.95,
+    "nesterov": true,
+    "betas": [
+      0.9,
+      0.95
+    ],
+    "eps": 1e-08,
+    "ns_epsilon": 1e-07,
+    "legacy_momentum_policy": "error",
+    "adjust_lr": "rms_norm",
+    "extra_scale_factor": 0.2,
+    "enable_all2all": true,
+    "clip_grad_mode": "all",
+    "adamw_foreach": true
+  },
+  "fsdp_cfg": {
+    "tp_size": 1,
+    "ep_size": 1,
+    "reshard_after_forward": false,
+    "gradient_accumulation_no_sync": true,
+    "recompute_ratio": 0.0,
+    "vision_recompute_ratio": 0.0,
+    "checkpoint_preserve_rng_state": true,
+    "cpu_offload": false,
+    "param_dtype": "torch.bfloat16",
+    "reduce_dtype": "torch.bfloat16",
+    "fp32_lm_head": false,
+    "torch_compile": false,
+    "mesh_prefix": "default",
+    "requires_grad": true,
+    "hsdp_sharding_size": null
+  },
+  "loss_cfg": {
+    "ignore_idx": -100,
+    "mode": "chunk",
+    "chunk_size": 8192,
+    "ce_kernel": "flash_attn",
+    "loss_reduction": "token",
+    "logits_z_loss_alpha": 1e-05
+  },
+  "trainer": {
+    "global_batch_size": 2048,
+    "total_step": 16465,
+    "seed": 1234,
+    "intra_layer_micro_batch": 1,
+    "checkpoint_interval": 1000,
+    "checkpoint_maxkeep": 5,
+    "hf_interval": null,
+    "sp_size": 1
+  }
+}
