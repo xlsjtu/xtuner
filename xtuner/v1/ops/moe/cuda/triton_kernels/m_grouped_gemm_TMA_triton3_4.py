@@ -275,6 +275,10 @@ def m_grouped_gemm(A: Tensor, B: Tensor, size_per_group: torch.Tensor, trans_b: 
     assert A.dim() == 2
     assert B.dim() == 3
 
+    # The TMA kernels reinterpret pointers as 16-bit values; reject other storage types before launch.
+    if A.dtype not in (torch.bfloat16, torch.float16) or B.dtype not in (torch.bfloat16, torch.float16):
+        raise TypeError(f"m_grouped_gemm supports only bfloat16/float16 inputs, got A={A.dtype}, B={B.dtype}")
+
     M, K = A.shape
 
     assert A.stride(-1) == 1, "Please make sure A is K-major"

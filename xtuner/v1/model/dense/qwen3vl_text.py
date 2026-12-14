@@ -1,17 +1,19 @@
 import re
 
 import torch
+import torch.nn.functional as F
 
 from xtuner.v1.data_proto import SequenceContext
 from xtuner.v1.loss import BaseLossContext
 from xtuner.v1.model.base import ModelOutputs
-from xtuner.v1.module.decoder_layer.dense_decoder_layer import DenseDecoderLayerOutput
+from xtuner.v1.module.residual.mudd import Qwen35MUDDState
 
-from .qwen3 import Qwen3Dense, Qwen3Dense2BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig
+from .dense import DenseModelOutputs
+from .qwen3 import Qwen3Dense, Qwen3Dense4BConfig, Qwen3Dense8BConfig
 
 
 class Qwen3VLTextDense(Qwen3Dense):
-    def _model_hf_keys(self, key: str) -> list[str]:
+    def to_hf_key_list(self, key: str) -> list[str]:
         if self.config.tie_word_embeddings and "lm_head" in key:
             key = key.replace("lm_head", "embed_tokens")
 
@@ -43,9 +45,12 @@ class Qwen3VLTextDense(Qwen3Dense):
         input_ids = seq_ctx.input_ids
         position_ids = seq_ctx.position_ids
 
-        if input_ids is not None:
+        if self.longcat_ngram is not None:
+            hidden_states = self.embed_main_input(seq_ctx)
+        elif input_ids is not None:
             hidden_states = self.embed_tokens(input_ids)
         else:
+            assert seq_ctx.inputs_embeds is not None
             hidden_states = seq_ctx.inputs_embeds
 
         # create position embeddings to be shared across the decoder layers
@@ -62,14 +67,24 @@ class Qwen3VLTextDense(Qwen3Dense):
         deepstack_visual_embeds = seq_ctx.deepstack_visual_embeds
         visual_pos_masks = seq_ctx.visual_pos_masks
         # =====================================================
+        mudd_state: Qwen35MUDDState | None = None
+        if self.mudd is not None:
+            mudd_state = self.mudd.initial_state(hidden_states)
 
         for idx, decoder_layer in self.layers.items():
-            layer_results: DenseDecoderLayerOutput = decoder_layer(
+            current_raw = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
+                mudd_streams=mudd_state.streams if mudd_state is not None else None,
             )
-            hidden_states = layer_results["hidden_states"]
+
+            if self.mudd is not None:
+                assert mudd_state is not None
+                mudd_state = self.mudd.finish_layer(int(idx), current_raw, mudd_state)
+                hidden_states = self.mudd.final_read(mudd_state)
+            else:
+                hidden_states = current_raw
 
             if deepstack_visual_embeds is not None and ((idx := int(idx)) in range(len(deepstack_visual_embeds))):
                 assert visual_pos_masks is not None
@@ -78,11 +93,12 @@ class Qwen3VLTextDense(Qwen3Dense):
             if self.config.return_hidden_states:
                 output["hidden_states"].append(hidden_states)
 
+        layer_hidden_states = hidden_states
         hidden_states = self.norm(hidden_states)
 
         if loss_ctx is None:
             # Inference mode
-            _, (logits, _) = self.lm_head(hidden_states, None)
+            logits = F.linear(hidden_states, self.lm_head.weight, self.lm_head.bias)
             output["logits"] = logits
         else:
             # Training mode
@@ -91,12 +107,16 @@ class Qwen3VLTextDense(Qwen3Dense):
             output["logits"] = logits
             output["extra_info"] = extra_info
 
-        return ModelOutputs(**output)
+        mtp_loss = self._forward_mtp(
+            layer_hidden_states=layer_hidden_states,
+            seq_ctx=seq_ctx,
+            position_embeddings=position_embeddings,
+            loss_ctx=loss_ctx,
+        )
+        if mtp_loss is not None:
+            output["mtp_loss"] = mtp_loss
 
-
-class Qwen3VLTextDense2BConfig(Qwen3Dense2BConfig):
-    def build(self) -> Qwen3VLTextDense:
-        return Qwen3VLTextDense(self)
+        return DenseModelOutputs(**output)
 
 
 class Qwen3VLTextDense4BConfig(Qwen3Dense4BConfig):

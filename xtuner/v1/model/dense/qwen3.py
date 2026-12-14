@@ -14,7 +14,7 @@ from .dense import Dense
 
 
 class Qwen3Dense(Dense):
-    def _model_hf_keys(self, key: str) -> list[str]:
+    def to_hf_key_list(self, key: str) -> list[str]:
         if self.config.tie_word_embeddings and "lm_head" in key:
             key = key.replace("lm_head", "embed_tokens")
 
@@ -122,30 +122,6 @@ class Qwen3Dense8BConfig(Qwen3DenseConfig):
         num_attention_heads=32, num_key_value_heads=8, head_dim=128, qk_norm=True, sliding_window=1024
     )
     tie_word_embeddings: bool = False
-
-
-class Qwen3Dense2BConfig(Qwen3DenseConfig):
-    """Language-tower size used by Qwen3-VL-2B (not a standalone Qwen3-2B HF
-    model)."""
-
-    vocab_size: int = 151936
-    max_position_embeddings: int = 262144
-    eos_token_id: int = 151645
-    bos_token_id: int = 151643
-    num_hidden_layers: int = 28
-    max_window_layers: int = 28
-    hidden_size: int = 2048
-    intermediate_size: int = 6144
-    rms_norm_eps: float = 1e-6
-    rope_parameters_cfg: RopeParametersConfig = Field(
-        default_factory=lambda: RopeParametersConfig(rope_theta=5000000.0)
-    )
-    hidden_act: str = "silu"
-
-    attention: MHAConfig = MHAConfig(
-        num_attention_heads=16, num_key_value_heads=8, head_dim=128, qk_norm=True, sliding_window=None
-    )
-    tie_word_embeddings: bool = True
 
 
 class Qwen3Dense4BConfig(Qwen3DenseConfig):

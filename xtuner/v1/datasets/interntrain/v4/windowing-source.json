@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/Liu-yuliang/megatron_ncp_qwen35",
+  "branch": "codex/midtrain3t-parallel-cache-20261103",
+  "commit": "225f52e097f1d7c4e1cb6f80b2047e11547d3dd3",
+  "path": "examples/conceptlm/midtraining/vendor/monet/v4_windowing.py",
+  "sha256": "443ed51faef95c3509273770b81fb4a7c9b9652fd0a05fc22429ce7624523efb",
+  "policy": "all windows only; actual model tokenizer; existing quality gates retained",
+  "source_sha256": "b7919bb0e192a5fdede8c9aadf0e0b2ed088c6882c2c0b6adb4f84d5e98fbebc",
+  "changes": "Repository formatting only; cursor/windowing behavior retained"
+}

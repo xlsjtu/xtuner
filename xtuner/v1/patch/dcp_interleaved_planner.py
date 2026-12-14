@@ -29,6 +29,7 @@ from torch.distributed.checkpoint.metadata import (
     ChunkStorageMetadata,
     MetadataIndex,
     TensorProperties,
+    TensorStorageMetadata,
 )
 from torch.distributed.checkpoint.planner import (
     LoadPlan,
@@ -134,6 +135,19 @@ class InterleavedShardLoadPlanner(DefaultLoadPlanner):
                     raise RuntimeError(f"Missing key in checkpoint state_dict: {fqn}.")
                 continue
             md = self.metadata.state_dict_metadata[fqn]
+            # Old SwapAdamW checkpoints saved one local shard as a full tensor.
+            # Reading only its intersection would silently leave other shards
+            # uninitialized; missing moments cannot be reconstructed on resume.
+            if (
+                fqn.startswith("optimizer.state.")
+                and isinstance(obj, DTensor)
+                and isinstance(md, TensorStorageMetadata)
+                and obj.size() != md.size
+            ):
+                raise RuntimeError(
+                    f"Optimizer state shape mismatch for {fqn}: checkpoint {tuple(md.size)}, "
+                    f"expected {tuple(obj.size())}. The checkpoint may contain truncated SwapAdamW states."
+                )
             if isinstance(obj, DTensor):
                 if obj.device_mesh.get_coordinate() is None:
                     continue

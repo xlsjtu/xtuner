@@ -4,11 +4,12 @@ from typing import Annotated, Literal
 import torch
 import torch.nn as nn
 from cyclopts import Parameter
-from pydantic import BaseModel, ConfigDict
-
-from xtuner.v1.utils.device import get_device
+from pydantic import BaseModel, ConfigDict, model_validator
+from torch.distributed import ProcessGroup
+from typing_extensions import Self
 
 from .protocol import RouterProtocol, RouterResults
+from .quantile_balancing import QuantileBalanceTracker, quantile_routing
 
 
 class NoAuxRouterConfig(BaseModel):
@@ -21,6 +22,19 @@ class NoAuxRouterConfig(BaseModel):
     router_bias_update_speed: float = 0.001
     use_grouped_router: bool = False
     router_n_groups: int | None = None
+    bias_update_method: Literal["sign", "quantile"] = "sign"
+    quantile_num_bins: int = 1000
+
+    @model_validator(mode="after")
+    def _validate_quantile(self) -> Self:
+        if self.bias_update_method == "quantile":
+            if self.scoring_func != "sigmoid" or not self.norm_topk_prob:
+                raise ValueError("QB requires sigmoid scoring and norm_topk_prob=True")
+            if self.use_grouped_router or self.n_group != 1 or self.topk_group != 1:
+                raise ValueError("QB does not support group-limited routing")
+            if self.quantile_num_bins < 2:
+                raise ValueError("QB quantile_num_bins must be at least 2")
+        return self
 
     def build(
         self,
@@ -31,6 +45,8 @@ class NoAuxRouterConfig(BaseModel):
         use_grouped_router = cfg.pop("use_grouped_router")
         router_n_groups = cfg.pop("router_n_groups")
         if use_grouped_router:
+            cfg.pop("bias_update_method")
+            cfg.pop("quantile_num_bins")
             print("Using NoAuxGroupedRouter")
             assert router_n_groups is not None, "router_n_groups must be specified for NoAuxGroupedRouter"
             return NoAuxGroupedRouter(
@@ -61,6 +77,8 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         topk_group: int,
         norm_topk_prob: bool = True,
         router_bias_update_speed: float = 0.001,
+        bias_update_method: Literal["sign", "quantile"] = "sign",
+        quantile_num_bins: int = 1000,
     ):
         super().__init__()
         self.top_k = num_experts_per_tok
@@ -71,14 +89,53 @@ class NoAuxRouter(nn.Module, RouterProtocol):
         self.topk_group = topk_group
 
         self.norm_topk_prob = norm_topk_prob
-        self.register_buffer(
-            "e_score_correction_bias", torch.empty((self.n_routed_experts), device=get_device(), dtype=torch.float32)
-        )
-        # The bias is accumulated after every optimizer step, so bf16 would eat the update; read by
-        # `BaseModel.precision` to keep it out of dtype casts and write it back as fp32.
-        self.fp32_buffer_names = ("e_score_correction_bias",)
+        self.register_buffer("e_score_correction_bias", torch.empty(self.n_routed_experts, dtype=torch.float32))
+        self.quantile_tracker: QuantileBalanceTracker | None = None
+        if bias_update_method == "quantile":
+            if not 0 < self.top_k < self.n_routed_experts:
+                raise ValueError("QB requires 0 < top_k < num_experts")
+            if scoring_func != "sigmoid" or not norm_topk_prob or n_group != 1 or topk_group != 1:
+                raise ValueError("QB requires normalized sigmoid routing without group limits")
+            self.quantile_tracker = QuantileBalanceTracker(
+                self.n_routed_experts, quantile_num_bins, self.e_score_correction_bias.device
+            )
 
-    def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None) -> RouterResults:
+    def begin_router_step(self) -> None:
+        """Reset QB temporary statistics from the current persistent bias."""
+        if self.training and self.quantile_tracker is not None:
+            self.quantile_tracker.begin_step(self.e_score_correction_bias)
+
+    def finish_router_step(self, group: ProcessGroup | None) -> None:
+        """Recover the next-step QB bias; legacy sign updating stays in MoE.
+
+        Args:
+            group (ProcessGroup | None): Group supplied by the model's step hook.
+        """
+        if self.training and self.quantile_tracker is not None:
+            self.quantile_tracker.finish_step(self.e_score_correction_bias, self.top_k, group)
+
+    def forward(
+        self,
+        logits,
+        rollout_routed_experts: torch.Tensor | None = None,
+        valid_token_mask: torch.Tensor | None = None,
+        all_tokens_valid: bool = False,
+        compute_expert_counts: bool = True,
+    ) -> RouterResults:
+        if self.quantile_tracker is not None:
+            if rollout_routed_experts is not None or os.getenv("XTUNER_ROUTER_DEBUG") == "true":
+                raise ValueError("QB does not support routing replay or randomized debug routing")
+            return quantile_routing(
+                logits,
+                self.e_score_correction_bias,
+                self.top_k,
+                self.router_scaling_factor,
+                self.quantile_tracker,
+                self.training,
+                valid_token_mask,
+                all_tokens_valid=all_tokens_valid,
+                compute_expert_counts=compute_expert_counts,
+            )
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
         else:
@@ -149,7 +206,7 @@ class NoAuxRouter(nn.Module, RouterProtocol):
             "router_weights": scores_for_choice,
             "topk_weights": topk_weight,
             "topk_ids": topk_ids,
-            "topkens_per_expert": tokens_per_expert,
+            "tokens_per_expert": tokens_per_expert,
         }
 
 
@@ -181,7 +238,16 @@ class NoAuxGroupedRouter(NoAuxRouter):
         )
         self.router_n_groups = router_n_groups
 
-    def forward(self, logits, rollout_routed_experts: torch.Tensor | None = None) -> RouterResults:
+    def forward(
+        self,
+        logits: torch.Tensor,
+        rollout_routed_experts: torch.Tensor | None = None,
+        valid_token_mask: torch.Tensor | None = None,
+        all_tokens_valid: bool = False,
+        compute_expert_counts: bool = True,
+    ) -> RouterResults:
+        # Grouped sign routing has no per-step histogram to mask.
+        del valid_token_mask, all_tokens_valid, compute_expert_counts
         seq, ne = logits.shape
         if self.scoring_func == "sigmoid":
             scores = logits.sigmoid()
@@ -240,5 +306,5 @@ class NoAuxGroupedRouter(NoAuxRouter):
             "router_weights": scores_for_choice,
             "topk_weights": topk_weight,
             "topk_ids": topk_ids,
-            "topkens_per_expert": tokens_per_expert,
+            "tokens_per_expert": tokens_per_expert,
         }

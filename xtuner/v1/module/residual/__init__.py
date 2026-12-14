@@ -1,0 +1,1 @@
+"""Reusable residual components."""

@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/PussyCat0700/interntrain-data-kit",
+  "commit": "618b7136d0cf49c897492260797e9b69c845b8f5",
+  "path": "src/monet/source_views.py",
+  "sha256": "03527fa4643bb42643a3c98aebd90257cda69e6c0e56bee7ccc62e90231b8e2c",
+  "source_sha256": "30047fd7718f02c5e7215a0e041a90d7817ec10c5f22ef5ae71a96e285d3f936",
+  "changes": "Static type annotations and repository formatting only; sampling/count algorithms unchanged"
+}

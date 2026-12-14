@@ -23,26 +23,17 @@ class MTPConfig(BaseModel):
         share_weights (bool): Whether to share the weights of the MTP layers.
             If True, the weights of the MTP layers are shared across all layers.
             Default: False.
-        frozen (bool): Whether to retain MTP parameters for export and rollout weight updates without
-            training them or executing the MTP training forward pass. Default: False.
+        decoder_layer_type (str | None): Decoder layer type used by MTP. When
+            unset, the model keeps the historical behavior of matching the
+            final backbone layer. This is needed by hybrid models whose MTP
+            pattern is specified independently from the backbone pattern.
         detach_mtp_lm_head_weight (bool): Whether to detach the LM head weight.
             This is used in RL training. Default is False.
         detach_mtp_inputs (bool): Whether to detach the input embeddings and hidden states.
             This is used in RL training. Default is False.
-        loss_scaling_factor (float): Scaling factor for MTP loss. Per-depth CE is
-            averaged across depths; e2e TV is already normalized by the configured
-            speculative horizon. The selected objective is multiplied by this
-            factor. Default: 0.1.
-        loss_type (str): MTP training objective. ``"ce"`` preserves the existing
-            per-depth cross-entropy objective. ``"e2e_tv"`` directly optimizes the
-            expected multi-step rejection-sampling acceptance length. Default: ``"ce"``.
-        tv_loss_chunk_size (int): Number of token positions processed together when
-            computing the exact full-vocabulary TV overlap. Default: 128.
-        use_local_future_embeddings (bool): Gather supplied embeddings once, then
-            materialize only the local SP slice for each prediction depth. All depths
-            reuse the unshifted sequence metadata; future tokens are passed explicitly
-            via ``future_embeddings``. Token-ID-only inputs keep the rolling path.
-            Default: True. Set False to restore the full-sequence rolling path.
+        loss_scaling_factor (float): Scaling factor for MTP loss. The total MTP loss
+            is computed as the average of losses across all depths, multiplied by
+            this factor. Default: 0.1.
 
     Example:
         >>> # In model config
@@ -60,10 +51,10 @@ class MTPConfig(BaseModel):
 
     num_layers: Annotated[int, Parameter(group="model")]
     share_weights: Annotated[bool, Parameter(group="model")] = False
-    frozen: Annotated[bool, Parameter(group="model")] = False
+    decoder_layer_type: Annotated[
+        Literal["full_attention", "sliding_attention", "linear_attention"] | None,
+        Parameter(group="model"),
+    ] = None
     detach_mtp_lm_head_weight: Annotated[bool, Parameter(group="model")] = False
     detach_mtp_inputs: Annotated[bool, Parameter(group="model")] = False
     loss_scaling_factor: Annotated[float, Parameter(group="model")] = 0.1
-    loss_type: Annotated[Literal["ce", "e2e_tv"], Parameter(group="model")] = "ce"
-    tv_loss_chunk_size: Annotated[int, Parameter(group="model")] = 128
-    use_local_future_embeddings: Annotated[bool, Parameter(group="model")] = True

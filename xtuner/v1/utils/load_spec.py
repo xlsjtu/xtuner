@@ -118,7 +118,6 @@ class HFLoadPlan(BaseModel):
     target_shape: tuple[int, ...]
     copy_regions: list[LoadCopyRegion] = Field(default_factory=list)
     zero_unwritten_target: bool = False
-    source_is_canonical: bool = False
 
     @torch.no_grad()
     def load_into(
@@ -145,76 +144,11 @@ class HFLoadPlan(BaseModel):
         if not self.copy_regions:
             return
 
-        if self.source_is_canonical:
-            assert len(checkpoint_tensors) == 1, (
-                f"Prepared canonical source for {self.name} must contain one tensor, got {len(checkpoint_tensors)}"
-            )
-            canonical_tensor = checkpoint_tensors[0]
-        else:
-            canonical_tensor = self._canonicalize_source(checkpoint_tensors, canonicalize)
+        canonical_tensor = self._canonicalize_source(checkpoint_tensors, canonicalize)
         for region in self.copy_regions:
             source = self._narrow_region(canonical_tensor, region.source_offsets, region.sizes)
             target = self._narrow_region(local_tensor, region.target_offsets, region.sizes)
             target.copy_(source)
-
-    def localize_checkpoint(
-        self,
-        checkpoint_tensors: list[torch.Tensor],
-        canonicalize: Callable[[str, torch.Tensor], torch.Tensor],
-    ) -> tuple["HFLoadPlan", list[torch.Tensor]]:
-        """Canonicalize and crop a checkpoint tensor to this rank's source
-        regions.
-
-        CPU prefetch keeps only the source data needed by this rank.  The
-        returned plan uses offsets relative to the cropped canonical tensor, so
-        ``load_into`` can materialize it without reconstructing the full HF
-        tensor later.
-        """
-        if not self.copy_regions:
-            return (
-                self.model_copy(
-                    update={
-                        "hf_keys": [],
-                        "fused_dim": None,
-                        "canonical_source_shape": None,
-                        "source_is_canonical": True,
-                    }
-                ),
-                [],
-            )
-
-        canonical_tensor = self._canonicalize_source(checkpoint_tensors, canonicalize)
-        ndim = canonical_tensor.dim()
-        source_min = [min(region.source_offsets[dim] for region in self.copy_regions) for dim in range(ndim)]
-        source_max = [
-            max(region.source_offsets[dim] + region.sizes[dim] for region in self.copy_regions) for dim in range(ndim)
-        ]
-        cropped = canonical_tensor
-        for dim, (start, end) in enumerate(zip(source_min, source_max, strict=True)):
-            cropped = cropped.narrow(dim, start, end - start)
-        # Avoid unconditional .clone(); .contiguous() is zero-copy when already
-        # contiguous and copies only if strided.
-        cropped = cropped.contiguous()
-        localized_regions = [
-            region.model_copy(
-                update={
-                    "source_offsets": tuple(
-                        offset - minimum for offset, minimum in zip(region.source_offsets, source_min, strict=True)
-                    )
-                }
-            )
-            for region in self.copy_regions
-        ]
-        localized_plan = self.model_copy(
-            update={
-                "hf_keys": ["__prepared_canonical__"],
-                "fused_dim": None,
-                "canonical_source_shape": tuple(cropped.shape),
-                "copy_regions": localized_regions,
-                "source_is_canonical": True,
-            }
-        )
-        return localized_plan, [cropped]
 
     def _canonicalize_source(
         self,
@@ -630,9 +564,8 @@ class LoadSpec(BaseModel):
             This is the runtime shape and may include padding introduced by XTuner float8 weights.
         fused_dim (int | None): HF key concatenation dim when ``len(global_hf_keys) > 1``; ``None`` otherwise.
         shards (list[ShardDescriptor]): Partitions applied to the full tensor in outer-to-inner order.
-        origin_shape (tuple[int, ...] | None): Checkpoint-visible global shape after trimming runtime-only padding.
-            The current caller sets it from fp8 tensor metadata; ``None`` means the runtime shape is already the
-            checkpoint shape.
+        origin_shape (tuple[int, ...] | None): Checkpoint-visible global shape after trimming runtime-only or
+            model-specific logical padding. ``None`` means the runtime shape is already the checkpoint shape.
         local_shape (tuple[int, ...] | None): Runtime local-tensor shape. It is recorded explicitly for layouts such
             as InterleavedShard and checked against the shape derived from ``global_shape`` and ``shards``.
     """
@@ -681,8 +614,8 @@ class LoadSpec(BaseModel):
             name (str): Fully-qualified parameter or buffer name on the xtuner side.
             hf_keys (list[str]): HF key list corresponding to ``tensor``.
             tensor (torch.Tensor | DTensor): Runtime tensor whose DTensor placements should be captured.
-            origin_shape (tuple[int, ...] | None): Optional checkpoint-visible shape after trimming runtime-only
-                padding.
+            origin_shape (tuple[int, ...] | None): Optional checkpoint-visible shape after trimming runtime-only or
+                model-specific logical padding.
 
         Returns:
             LoadSpec: Spec derived from the runtime tensor layout.
@@ -714,8 +647,8 @@ class LoadSpec(BaseModel):
     def plan_hf_load(self) -> HFLoadPlan:
         """Build a safetensors read plan from this layout spec.
 
-        Runtime-only padding currently comes from XTuner float8 weights. In that case, ``origin_shape`` is used as
-        the checkpoint-visible full tensor shape, while ``global_shape`` and ``shards`` still describe the padded
+        ``origin_shape`` is used as the checkpoint-visible full tensor shape when runtime-only or model-specific
+        padding makes it smaller than ``global_shape``. ``global_shape`` and ``shards`` still describe the padded
         runtime layout that this rank owns.
 
         Returns:

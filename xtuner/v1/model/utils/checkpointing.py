@@ -11,14 +11,7 @@ from torch.utils._pytree import TreeSpec, tree_flatten, tree_unflatten
 from torch.utils.checkpoint import checkpoint
 
 
-__all__ = ["apply_activation_checkpointing", "is_checkpoint_replay", "reuse_during_recompute"]
-
-
-def is_checkpoint_replay() -> bool:
-    """Return True while reentrant activation checkpoint is replaying
-    forward."""
-    state = _CURRENT_ACTIVATION_CHECKPOINT.get()
-    return state is not None and state[1]
+__all__ = ["apply_activation_checkpointing", "reuse_during_recompute"]
 
 
 class _ActivationCheckpointFrame:
@@ -46,6 +39,11 @@ _CURRENT_ACTIVATION_CHECKPOINT: ContextVar[tuple[_ActivationCheckpointFrame, boo
     "xtuner_current_activation_checkpoint",
     default=None,
 )
+
+
+def _activation_checkpoint_replaying() -> bool:
+    state = _CURRENT_ACTIVATION_CHECKPOINT.get()
+    return state is not None and state[1]
 
 
 @torch.compiler.disable(recursive=False)

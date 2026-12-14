@@ -26,7 +26,6 @@ from transformers import PreTrainedTokenizer
 from xtuner.v1.utils import get_logger, log_rank0
 
 from .ftdp import FtdpTokenizeFunction
-from .mllm_tokenize_fn import InternS1VLTokenizeFunction, Qwen3VLTokenizeFunction
 from .pt_tokenize_fn import PretrainTokenizeFunction
 from .sft_tokenize_fn import OpenaiTokenizeFunction
 
@@ -150,6 +149,11 @@ def _label_processor_wrapper(fn):
 
 
 if os.environ.get("XTUNER_SKIP_EMPTY_THINK", "0") == "1":
+    from .mllm_tokenize_fn import (
+        InternS1VLTokenizeFunction,
+        Qwen3VLTokenizeFunction,
+    )
+
     for tokenize_fn_class in [
         Qwen3VLTokenizeFunction,
         InternS1VLTokenizeFunction,

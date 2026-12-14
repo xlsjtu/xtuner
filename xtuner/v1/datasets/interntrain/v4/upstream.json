@@ -1,0 +1,38 @@
+{
+  "v4_semantics/__init__.py": {
+    "source": "/mnt/afs-ptdata-shared/zhangjunming/midtrain_v4/interntrain_delivery_20261029/training_plugin/monet/v4_semantics/__init__.py",
+    "sha256": "e156e2eea09a3e2e468c3838b09fa54af0c01b41899986ffe12a7dca02d78aa6",
+    "source_sha256": "a1d40c9bb54ad5a127f6dd8a6b6797c6a184b6853a3b6009785b715567521e54",
+    "changes": "Public rendering dispatcher exports; no longer claims byte identity."
+  },
+  "v4_semantics/tokenization.py": {
+    "source": "/mnt/afs-ptdata-shared/zhangjunming/midtrain_v4/interntrain_delivery_20261029/training_plugin/monet/v4_semantics/tokenization.py",
+    "sha256": "749ff0d08096c3634f6599032406eb5634871f72f1c7f551a1b8a03d4b5aa2eb",
+    "source_sha256": "8932dc94ef3f6f8fb8e5eafb80a6ef0e7ff1c44790b41d456f6b94d1be386972",
+    "changes": "Shared segment field validation rejects unconsumed fields; valid rendering and BPE unchanged."
+  },
+  "v4_messages_wrapper.py": {
+    "source": "/mnt/afs-ptdata-shared/zhangjunming/midtrain_v4/interntrain_delivery_20261029/training_plugin/monet/v4_messages_wrapper.py",
+    "sha256": "989503810c2241161b7bf7c56be55e6fc9d7edd2bfb4e09b0008fc8bdb177aba",
+    "source_sha256": "ff362eaf10d060128d5ca0409272596b1861072d1d3d0a8b8b1f146fc2180034",
+    "changes": "Shared segment validation and explicit unshifted-to-shifted label contract; valid tokens and masks unchanged."
+  },
+  "v4_semantics/dispatcher.py": {
+    "source": "/mnt/afs-ptdata-shared/zhangjunming/midtrain_v4/interntrain_delivery_20261029/training_plugin/monet/v4_semantics/tokenization_v2_candidate.py",
+    "sha256": "3877d64f612909985d0eb5d8fe5a96b79b7d84cb09cbf882fc7bd53d5c23933b",
+    "source_sha256": "9c8c65eabc76ca52d58894a10cafb835577c3a9dcfc20064da38c9913a1017c5",
+    "changes": "Renamed upstream candidate to dispatcher; record-specific template_version and shared segment validation; valid rendering and BPE unchanged."
+  },
+  "v4_semantics/segment_schema.py": {
+    "source": null,
+    "source_sha256": null,
+    "sha256": "a859abcfcc68ee097868e11dab2f5e1b9c6e8971eaf28780c2b4a5e97ec7dae8",
+    "changes": "Local shared admission/label contract extracted from the provider adapter; no independent upstream file."
+  },
+  "label_contract.py": {
+    "source": null,
+    "source_sha256": null,
+    "sha256": "7470a1fe920dac926f25444bc13b2ca5f5985a0d88ff0358f464ae110a3476e1",
+    "changes": "Local shared admission/label contract extracted from the provider adapter; no independent upstream file."
+  }
+}

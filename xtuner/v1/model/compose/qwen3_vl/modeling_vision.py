@@ -91,9 +91,8 @@ class Qwen3VLVisionRotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def forward(self, seqlen: int) -> torch.Tensor:
-        # Keep RoPE angles in fp32 when model.to(bfloat16) casts the nonpersistent buffer.
-        seq = torch.arange(seqlen, device=self.inv_freq.device, dtype=torch.float32)
-        freqs = torch.outer(seq, self.inv_freq.float()).to(DEVICE)
+        seq = torch.arange(seqlen, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
+        freqs = torch.outer(seq, self.inv_freq).to(DEVICE)
         return freqs
 
 
@@ -302,18 +301,12 @@ class Qwen3VLVisionModel(BaseModel):
         if (missing := expected_param_name - initialized_params):
             raise RuntimeError(f"{missing} is not initialized")
 
-    def _model_hf_keys(self, key: str) -> list[str]:
+    def to_hf_key_list(self, key: str) -> list[str]:
         return [self._hf_prefix + key]
 
     @override
-    def from_hf(
-        self,
-        hf_path: str | Path,
-        strict: bool = True,
-        *,
-        load_device: torch.device | str | None = None,
-    ) -> tuple:
-        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict, load_device=load_device)
+    def from_hf(self, hf_path: str | Path, strict: bool = True) -> tuple:
+        loaded_keys, unloaded_keys, missing_keys = super().from_hf(hf_path, strict)
         # If model is built on meta device, we need to rebuild rotary embedding since from_hf will not
         # load the `inv_freq` of RotaryEmbedding which is a inpersisitent buffer.
         return loaded_keys, unloaded_keys, missing_keys
@@ -322,15 +315,12 @@ class Qwen3VLVisionModel(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
     ):
         self.fsdp_config = fsdp_config
 
         mp_policy = MixedPrecisionPolicy(
             param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype, cast_forward_inputs=False
         )
-        self.precision.set_default_mp_policy(mp_policy)
 
         # NOTE: 在 cpu_offload 模式下，mesh 应该是 cuda 的，在 meta fully_shard 后在调用 .to_empty(device=cpu)
         self.fsdp_mesh = init_world_mesh()
@@ -367,7 +357,8 @@ class Qwen3VLVisionModel(BaseModel):
             if self.config.fully_shard:
                 self._fully_shard(
                     mesh=self.fsdp_mesh,
-                        reshard_after_forward=True,
+                    mp_policy=mp_policy,
+                    reshard_after_forward=True,
                     offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
                     module=layer,
                 )
@@ -378,6 +369,7 @@ class Qwen3VLVisionModel(BaseModel):
 
             self._fully_shard(
                 mesh=self.fsdp_mesh,
+                mp_policy=mp_policy,
                 reshard_after_forward=True,
                 offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
             )

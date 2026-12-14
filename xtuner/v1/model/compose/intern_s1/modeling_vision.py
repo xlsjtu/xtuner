@@ -1,8 +1,8 @@
 from functools import partial
 from torch import nn
 import torch
-from typing import Union, Optional, Callable, Self
-from typing_extensions import override
+from typing import Union, Optional, Callable
+from typing_extensions import Self, override
 import numpy as np
 
 from transformers.models.internvl.modeling_internvl import InternVLVisionEmbeddings
@@ -358,15 +358,13 @@ class InternS1VisionModel(BaseModel):
             hidden_states=encoder_outputs.hidden_states,
         )
 
-    def _model_hf_keys(self, key: str) -> list[str]:
+    def to_hf_key_list(self, key: str) -> list[str]:
         return [self._hf_prefix + key]
 
     @override
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
         checkpoint_preserve_rng_state = fsdp_config.checkpoint_preserve_rng_state
@@ -383,7 +381,6 @@ class InternS1VisionModel(BaseModel):
         mp_policy = MixedPrecisionPolicy(
             param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
         )
-        self.precision.set_default_mp_policy(mp_policy)
 
         # NOTE: 在 cpu_offload 模式下，mesh 应该是 cuda 的，在 meta fully_shard 后在调用 .to_empty(device=cpu)
         self.fsdp_mesh = init_world_mesh()
@@ -424,6 +421,7 @@ class InternS1VisionModel(BaseModel):
 
             self._fully_shard(
                 mesh=self.fsdp_mesh,
+                mp_policy=mp_policy,
                 reshard_after_forward=True,
                 offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
                 module=layer,
@@ -434,6 +432,7 @@ class InternS1VisionModel(BaseModel):
 
         self._fully_shard(
             mesh=self.fsdp_mesh,
+            mp_policy=mp_policy,
             reshard_after_forward=True,
             offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
         )

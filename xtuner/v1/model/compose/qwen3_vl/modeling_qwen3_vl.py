@@ -1,27 +1,32 @@
-import torch
 import copy
-from .qwen3_vl_config import Qwen3VLBaseConfig
-from xtuner.v1.loss import CELossContext
+
+import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as distF
-from xtuner.v1.model.moe.moe import SequenceContext
-from xtuner.v1.utils import get_logger, log_rank0
-from typing_extensions import override
-from xtuner.v1.model.moe.moe import MoEModelOutputs
-from xtuner.v1.model.moe.qwen3 import Qwen3MoE
-from torch.distributed.device_mesh import DeviceMesh
-from xtuner.v1.data_proto.utils import split_for_sequence_parallel
-from xtuner.v1.model import TorchCompileOption, DEFAULT_FLOAT8_CFG
-import torch
 from packaging.version import Version
-from ..base import BaseComposeModel, to_hf_key_list_wrapper
+from torch.distributed.device_mesh import DeviceMesh
+from typing_extensions import override
+
+from xtuner.v1.data_proto.utils import split_for_sequence_parallel
+from xtuner.v1.loss import CELossContext
+from xtuner.v1.model import DEFAULT_FLOAT8_CFG, TorchCompileOption
+from xtuner.v1.model.moe.moe import MoEModelOutputs, SequenceContext
+from xtuner.v1.utils import get_logger, log_rank0
+
+from ..base import BaseComposeModel
+from .qwen3_vl_config import Qwen3VLBaseConfig
+
 
 logger = get_logger()
 
 if Version(torch.__version__) >= Version("2.9.1"):
     QWEN3VL_COMPILE_CFG: dict[str, TorchCompileOption] = {
-        "xtuner.v1.model.compose.qwen3_vl.modeling_projector.Qwen3VLProjector.forward": TorchCompileOption(fullgraph=True),
-        "xtuner.v1.model.compose.qwen3_vl.modeling_vision.Qwen3VLVisionLayer.forward": TorchCompileOption(fullgraph=True),
+        "xtuner.v1.model.compose.qwen3_vl.modeling_projector.Qwen3VLProjector.forward": TorchCompileOption(
+            fullgraph=True
+        ),
+        "xtuner.v1.model.compose.qwen3_vl.modeling_vision.Qwen3VLVisionLayer.forward": TorchCompileOption(
+            fullgraph=True
+        ),
         **DEFAULT_FLOAT8_CFG,
     }
 else:
@@ -36,8 +41,10 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         if self.only_llm_forward:
             config.freeze_vision = True
             config.freeze_projector = True
-            log_rank0.warning("only_llm_forward is True, vision and projector will be frozen " \
-                              "regardless of their individual freeze settings.")
+            log_rank0.warning(
+                "only_llm_forward is True, vision and projector will be frozen "
+                "regardless of their individual freeze settings."
+            )
         super().__init__(config)  # type: ignore[arg-type]
 
         # if type(self.language_model) is Qwen3MoE:
@@ -54,10 +61,9 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
     def default_compile_cfg(self) -> dict[str, TorchCompileOption]:
         return QWEN3VL_COMPILE_CFG
 
-    def get_visual_features(self,
-                            pixel_values: torch.Tensor,
-                            grid_thw: torch.Tensor,
-                            sequence_parallel_mesh: DeviceMesh | None = None):
+    def get_visual_features(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, sequence_parallel_mesh: DeviceMesh | None = None
+    ):
         """Encodes images into continuous embeddings that can be forwarded to
         the language model. The deepstack visual features are also returned.
 
@@ -69,9 +75,9 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
             sequence_parallel_mesh (`DeviceMesh`, *optional*):
                 The mesh to use for sequence parallelism.
         """
-        image_embeds, deepstack_image_embeds = self.vision_tower(pixel_values,
-                                                                 grid_thw=grid_thw,
-                                                                 sequence_parallel_mesh=sequence_parallel_mesh)
+        image_embeds, deepstack_image_embeds = self.vision_tower(
+            pixel_values, grid_thw=grid_thw, sequence_parallel_mesh=sequence_parallel_mesh
+        )
         # merge
         image_embeds, deepstack_image_embeds = self.multi_modal_projector(image_embeds, deepstack_image_embeds)
         return image_embeds, deepstack_image_embeds
@@ -90,22 +96,24 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
 
         If the lengths are different, an error is raised.
         """
-        assert origin_pixel_len % 4 == 0, f"origin_pixel_len must be divisible by 4, but got {origin_pixel_len}. " \
-                                          f"Please check dataset setting."
+        assert origin_pixel_len % 4 == 0, (
+            f"origin_pixel_len must be divisible by 4, but got {origin_pixel_len}. Please check dataset setting."
+        )
         if sequence_parallel_mesh is not None and sequence_parallel_mesh.size() > 1:
             input_ids_list = [torch.empty_like(input_ids) for _ in range(sequence_parallel_mesh.size())]
             dist.all_gather(input_ids_list, input_ids, group=sequence_parallel_mesh.get_group())
             input_ids = torch.cat(input_ids_list, dim=1)  # type: ignore
 
             visual_features_list = distF.all_gather(visual_features, group=sequence_parallel_mesh.get_group())
-            visual_features = torch.cat(visual_features_list, dim=0)[:origin_pixel_len // 4]
+            visual_features = torch.cat(visual_features_list, dim=0)[: origin_pixel_len // 4]
 
             deepstack_image_embeds_list = []
             for deepstack_image_embed in deepstack_visual_embeds:
-                deepstack_image_embed_ = distF.all_gather(deepstack_image_embed,
-                                                          group=sequence_parallel_mesh.get_group())
+                deepstack_image_embed_ = distF.all_gather(
+                    deepstack_image_embed, group=sequence_parallel_mesh.get_group()
+                )
                 deepstack_image_embed = torch.cat(deepstack_image_embed_, dim=0)
-                deepstack_image_embed = deepstack_image_embed[:origin_pixel_len // 4]
+                deepstack_image_embed = deepstack_image_embed[: origin_pixel_len // 4]
                 deepstack_image_embeds_list.append(deepstack_image_embed)
             deepstack_visual_embeds = deepstack_image_embeds_list
 
@@ -124,14 +132,13 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
             assert special_visual_mask.size(0) == 1
             # special_visual_mask must be divisible by sp size
             special_visual_mask_per_rank = split_for_sequence_parallel(
-                special_visual_mask,
-                dim=1,
-                sp_mesh=sequence_parallel_mesh
+                special_visual_mask, dim=1, sp_mesh=sequence_parallel_mesh
             )
             n_visual_tokens_per_rank = special_visual_mask_per_rank.sum()
             sp_rank = sequence_parallel_mesh.get_local_rank()
-            start_index = special_visual_mask[:,
-                          :(special_visual_mask.shape[1] // sequence_parallel_mesh.size()) * sp_rank].sum()
+            start_index = special_visual_mask[
+                :, : (special_visual_mask.shape[1] // sequence_parallel_mesh.size()) * sp_rank
+            ].sum()
             end_index = start_index + n_visual_tokens_per_rank
             visual_features = visual_features[start_index:end_index]
             assert n_visual_tokens_per_rank == visual_features.shape[0]
@@ -144,8 +151,8 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         return special_visual_mask, visual_features, deepstack_visual_embeds
 
     def _prepare_llm_inputs(
-            self,
-            seq_ctx: SequenceContext,
+        self,
+        seq_ctx: SequenceContext,
     ) -> tuple[torch.FloatTensor, list[torch.Tensor] | None, torch.Tensor | None]:
         input_ids = seq_ctx.input_ids
         pixel_values = seq_ctx.pixel_values
@@ -153,14 +160,16 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         sequence_parallel_mesh = seq_ctx.sequence_parallel_mesh
 
         inputs_embeds = self.language_model.embed_tokens(input_ids)  # type: ignore
-        
+
         if pixel_values is not None:
-            assert self.only_llm_forward is False, "only_llm_forward is True, but pixel_values is not None. Please check your config setting."
+            assert self.only_llm_forward is False, (
+                "only_llm_forward is True, but pixel_values is not None. Please check your config setting."
+            )
             assert image_grid_thw is not None
             assert input_ids is not None
-            visual_embeds, deepstack_visual_embeds = self.get_visual_features(pixel_values,
-                                                                              image_grid_thw,
-                                                                              sequence_parallel_mesh)
+            visual_embeds, deepstack_visual_embeds = self.get_visual_features(
+                pixel_values, image_grid_thw, sequence_parallel_mesh
+            )
             try:
                 # To simplify and facilitate the processing of deepstack_visual_embeds inside language_model,
                 # we all-gather visual_embeds, and then split them based on the input_ids,
@@ -170,7 +179,7 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
                     visual_features=visual_embeds,
                     deepstack_visual_embeds=deepstack_visual_embeds,
                     sequence_parallel_mesh=sequence_parallel_mesh,
-                    origin_pixel_len=pixel_values.size(0)
+                    origin_pixel_len=pixel_values.size(0),
                 )
                 inputs_embeds[visual_pos_masks] = inputs_embeds[visual_pos_masks] * 0.0 + visual_features
             except Exception as e:
@@ -202,7 +211,9 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
             visual_pos_masks = None
         return inputs_embeds, deepstack_visual_embeds, visual_pos_masks
 
-    def forward(self, seq_ctx: SequenceContext | list[SequenceContext], loss_ctx: dict[str, CELossContext] | None = None) -> MoEModelOutputs:
+    def forward(
+        self, seq_ctx: SequenceContext | list[SequenceContext], loss_ctx: dict[str, CELossContext] | None = None
+    ) -> MoEModelOutputs:
         lang_seq_ctx: SequenceContext | list[SequenceContext]
         if isinstance(seq_ctx, list):
             lang_seq_ctx_list: list[SequenceContext] = []
@@ -210,7 +221,7 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
                 inputs_embeds, deepstack_visual_embeds, visual_pos_masks = self._prepare_llm_inputs(single_seq_ctx)
                 lang_seq_ctx_list.append(
                     single_seq_ctx.copy(
-                        input_ids=None,
+                        input_ids=single_seq_ctx.input_ids if self.language_model.longcat_ngram is not None else None,
                         inputs_embeds=inputs_embeds,
                         deepstack_visual_embeds=deepstack_visual_embeds,
                         visual_pos_masks=visual_pos_masks,
@@ -220,13 +231,10 @@ class Qwen3VLForConditionalGeneration(BaseComposeModel):
         elif isinstance(seq_ctx, SequenceContext):
             inputs_embeds, deepstack_visual_embeds, visual_pos_masks = self._prepare_llm_inputs(seq_ctx)
             lang_seq_ctx = seq_ctx.copy(
-                input_ids=None,
+                input_ids=seq_ctx.input_ids if self.language_model.longcat_ngram is not None else None,
                 inputs_embeds=inputs_embeds,
                 deepstack_visual_embeds=deepstack_visual_embeds,
                 visual_pos_masks=visual_pos_masks,
             )
-        outputs = self.language_model(
-            lang_seq_ctx,
-            loss_ctx
-        )
+        outputs = self.language_model(lang_seq_ctx, loss_ctx)
         return outputs

@@ -20,6 +20,7 @@ import numpy as np
 from torch.distributed.device_mesh import DeviceMesh
 from torch.utils.data import Sampler
 
+from xtuner.v1.datasets.sampler import checkpoint_sample_offset
 from xtuner.v1.utils import get_logger, log_rank0
 
 from .preset_pack import PresetPackDataset
@@ -172,8 +173,8 @@ class PresetSampler(Sampler):
 
     def get_state_dict(self, total_consumed_steps: int) -> dict:
         # Same convention as :class:`LengthGroupedSampler`: ``step`` is the global pack offset
-        # (modulo ``total_size``) into ``global_order``, shared across all ranks in the checkpoint.
-        global_step = total_consumed_steps % self.total_size
+        # into ``global_order``, shared across ranks; ``total_size`` marks an exhausted epoch.
+        global_step = checkpoint_sample_offset(total_consumed_steps, self.total_size)
         return {
             "epoch": self.epoch,
             "step": global_step,

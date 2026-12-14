@@ -1,63 +1,14 @@
-from typing import TypeGuard
+from typing import cast
 
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate, Shard
-from torch.distributed.tensor.placement_types import Placement, _StridedShard
+from torch.distributed.tensor.placement_types import Placement
 from torch.utils._foreach_utils import (
     _device_has_foreach_support,
     _has_foreach_support,
 )
-
-
-def is_sharded_placement(placement: Placement) -> TypeGuard[Shard | _StridedShard]:
-    """Check whether a placement splits a tensor dimension across ranks.
-
-    ``_StridedShard`` subclasses ``Shard`` in older PyTorch releases but not in newer ones, so both
-    types are named explicitly instead of relying on the class hierarchy.
-
-    Args:
-        placement (Placement): Placement to classify.
-
-    Returns:
-        TypeGuard[Shard | _StridedShard]: Whether the placement owns a disjoint slice.
-    """
-    return isinstance(placement, (Shard, _StridedShard))
-
-
-def materialize_full(param: torch.Tensor, *, name: str = "") -> torch.Tensor:
-    """Unwrap a parameter into a plain, whole :class:`torch.Tensor` for a
-    kernel that does not understand :class:`DTensor` (Triton, FLA, an absorbed-
-    MLA einsum, a compiled region).
-
-    Accepts only parameters that are already whole -- a plain tensor, or a ``Replicate``
-    :class:`DTensor` such as FSDP2 hands back after unsharding a module whose parameters were
-    replicated on the expert-parallel mesh. A sharded placement raises instead of returning
-    the local slice: every call site reshapes by head or channel immediately afterwards, so a
-    slice would be silently mis-grouped rather than caught as a shape error.
-
-    Note this is *not* a gradient-synchronization point. Unwrapping ends DTensor's autograd
-    contract: ``to_local`` labels the (per-rank different) gradient with the parameter's own
-    placement and communicates nothing, and ``full_tensor()`` without ``grad_placements``
-    behaves the same way. Replicated gradients are all-reduced separately by
-    ``MoE.scale_and_reduce_grad``.
-
-    Args:
-        param (torch.Tensor): Parameter to unwrap, possibly a :class:`DTensor`.
-        name (str): Parameter name, used only to make the error message locatable.
-
-    Returns:
-        torch.Tensor: The whole tensor, local to this rank.
-    """
-    if not isinstance(param, DTensor):
-        return param
-    if any(is_sharded_placement(placement) for placement in param.placements):
-        raise RuntimeError(
-            f"{name or 'parameter'} is still sharded ({param.placements}) where a whole tensor is "
-            "required; the local shard would be silently mis-grouped by the reshape that follows."
-        )
-    return param.to_local()
 
 
 def group_tensors_by_device_mesh_and_placements(
@@ -109,26 +60,27 @@ def cal_total_norm(
     ].device_mesh  # For eg: DeviceMesh('cuda', [0, 1], mesh_dim_names=('default.fsdp',))
     placements = tensors[0].placements  # For eg: (Shard(dim=0),)
     device = tensors[0].device  # For eg: device(type='cuda', index=0)
-    norms: tuple[DTensor, ...]
-    if (foreach is None and _has_foreach_support(tensors, device)) or (  # type: ignore
+    local_tensors = [tensor.to_local() for tensor in tensors]
+    norms: tuple[torch.Tensor, ...]
+    if (foreach is None and _has_foreach_support(local_tensors, device)) or (
         foreach and _device_has_foreach_support(device)
     ):
-        norms = torch._foreach_norm(tensors, norm_type, dtype=dtype)  # type: ignore
-        # element of norms is dtensor with placement of _NormPartial
-        # For example: norms[0] = DTensor(local_tensor=0.04525977373123169,
-        #                                 device_mesh=DeviceMesh('cuda', [0, 1], mesh_dim_names=('default.fsdp',)),
-        #                                 placements=(_NormPartial(reduce_op='sum', norm_type=2.0),))
+        # Run foreach directly on the local shards. DTensor dispatch eventually
+        # executes the same local foreach kernel, but adds operator propagation
+        # and wraps every scalar result back into a DTensor first.
+        norms = torch._foreach_norm(local_tensors, norm_type, dtype=dtype)  # type: ignore[assignment]
     elif foreach:
         raise RuntimeError(f"foreach=True was passed, but can't use the foreach API on {device.type} tensors")
     else:
-        norms = tuple(torch.linalg.vector_norm(g, norm_type, dtype=dtype) for g in tensors)
+        norms = tuple(torch.linalg.vector_norm(g, norm_type, dtype=dtype) for g in local_tensors)
 
-    local_norm = torch.linalg.vector_norm(torch.stack([norm.to_local() for norm in norms]), norm_type, dtype=dtype)
+    local_norm = torch.linalg.vector_norm(torch.stack(norms), norm_type, dtype=dtype)
     if norm_type == 2:
         local_norm_squared = local_norm**2
         for i, placement in enumerate(placements):
-            if is_sharded_placement(placement):
-                # Sharded placements own disjoint slices, so their squared norms add up.
+            if isinstance(placement, Shard):
+                # FSDP's strided bookkeeping placement is a Shard subclass, so
+                # RuntimeLayout owns the only concrete private-type dependency.
                 dist.all_reduce(local_norm_squared, group=device_mesh.get_group(i))
             elif isinstance(placement, Replicate):
                 pass
@@ -150,8 +102,8 @@ def is_evenly_distributed(dtensor: DTensor) -> bool:
     tensor_dim_to_mesh_dims: dict[int, list[int]] = {}
 
     for dim_idx, placement in enumerate(placements):
-        if is_sharded_placement(placement):
-            mesh_dim = placement.dim
+        if hasattr(placement, "is_shard") and placement.is_shard():
+            mesh_dim = cast(Shard, placement).dim
             if dim_idx not in tensor_dim_to_mesh_dims:
                 tensor_dim_to_mesh_dims[dim_idx] = []
             tensor_dim_to_mesh_dims[dim_idx].append(mesh_dim)

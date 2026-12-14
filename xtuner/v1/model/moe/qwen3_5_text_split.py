@@ -1,8 +1,14 @@
 import re
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, computed_field
+from typing_extensions import Self
 
+from transformers import PretrainedConfig
+from xtuner.v1.model.base import (
+    HFSaveCfg,
+)
 from xtuner.v1.model.moe.moe import BalancingLossConfig, MoEConfig, ZLossConfig
 from xtuner.v1.module.attention import GatedDeltaNetConfig, MHAConfig
 from xtuner.v1.module.rope import RopeParametersConfig
@@ -16,7 +22,9 @@ from .moe import MoE
 # You can sue `xtuner/tools/model_converters/split_qwen3_5_moe_fused_experts.py` to convert the official weight
 # to split format.
 class Qwen3_5_VLTextMoESplit(MoE):
-    def _model_hf_keys(self, key: str) -> list[str]:
+    def to_hf_key_list(self, key: str) -> list[str]:
+        if key.startswith("longcat_ngram."):
+            return ["model." + key]
         # Handle MTP parameters
         if key.startswith("mtp_block."):
             # Remove "mtp_block." prefix
@@ -26,6 +34,9 @@ class Qwen3_5_VLTextMoESplit(MoE):
             # xtuner: mtp_block.layers.{idx}.decoder_layer.{param}
             # HF: mtp.layers.{idx}.{param}
             key = re.sub(r"layers\.(\d+)\.decoder_layer\.", r"layers.\1.", key)
+            mtp_layer_type = self.config.mtp_config.decoder_layer_type or self.config.layers_type[-1]  # type: ignore[union-attr]
+            if mtp_layer_type == "linear_attention":
+                key = key.replace("self_attn", "linear_attn")
 
             # Handle MTP normalization layers
             # xtuner: mtp_block.layers.{idx}.enorm -> HF: mtp.pre_fc_norm_embedding
@@ -110,8 +121,36 @@ class Qwen3_5_VLTextMoESplit(MoE):
 
 
 class Qwen3_5_VLTextMoESplitConfig(MoEConfig):
+    bos_token_id: int | None = None
     with_shared_expert_gate: bool = True
     rms_norm_type: Literal["default", "zero_centered"] = "zero_centered"
+    # Keep GDN decay parameters in FP32 during FSDP forward and HF export.
+    hf_save_cfg: HFSaveCfg = HFSaveCfg(
+        fp32_keys_pattern=[
+            r"model(?:\.language_model)?\.layers\.\d+\.linear_attn\.norm\.weight",
+            r"model(?:\.language_model)?\.layers\.\d+\.linear_attn\.A_log",
+            r"model(?:\.language_model)?\.layers\.\d+\.linear_attn\.dt_bias",
+            r"^mtp\.layers\.\d+\.linear_attn\.norm\.weight$",
+            r"^mtp\.layers\.\d+\.linear_attn\.A_log$",
+            r"^mtp\.layers\.\d+\.linear_attn\.dt_bias$",
+        ],
+    )
+
+    @classmethod
+    def from_hf(cls, hf_path: str | Path) -> Self:
+        """Read the official text architecture and optional LongCat
+        configuration."""
+        from xtuner.v1.module.longcat_ngram.hf_config import read_qwen35_hf_config
+
+        return cls(**read_qwen35_hf_config(str(hf_path), moe=True, nested_keys=False))
+
+    @property
+    def hf_config(self) -> PretrainedConfig | None:
+        if self.longcat_ngram is None:
+            return super().hf_config
+        from xtuner.v1.module.longcat_ngram.hf_config import qwen35_hf_config
+
+        return qwen35_hf_config(self, moe=True)
 
     @computed_field
     def layers_type(self) -> list[Literal["full_attention", "linear_attention"]]:

@@ -1,13 +1,19 @@
 from pathlib import Path
 
-from torch.utils.tensorboard import SummaryWriter
-
 
 class TensorboardWriter:
     def __init__(
         self,
         log_dir: str | Path | None = None,
     ):
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+        except ModuleNotFoundError as exc:
+            raise ModuleNotFoundError(
+                "TensorBoard logging requires the optional 'tensorboard' package; "
+                "install it or use exp_tracker='jsonl'."
+            ) from exc
+
         if log_dir is None:
             log_dir = Path()
 

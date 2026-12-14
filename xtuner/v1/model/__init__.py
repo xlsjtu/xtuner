@@ -13,21 +13,34 @@ from .compose.internvl import (
 )
 from .compose.qwen3_5 import Qwen3_5_VLDense4BConfig, Qwen3_5_VLMoE35BA3Config
 from .compose.qwen3_vl import (
-    Qwen3VLDense2BConfig,
     Qwen3VLDense4BConfig,
     Qwen3VLDense8BConfig,
     Qwen3VLMoE30BA3Config,
     Qwen3VLMoE235BA22Config,
 )
+from .dense.concept_olmo import (
+    ConceptLMV22VQ,
+    ConceptLMV22VQConfig,
+    ConceptOlmoStage2V1Config,
+)
+from .dense.conceptlm_qwen35_2b import ConceptLMQwen35, ConceptLMQwen35Config
+from .dense.conceptlm_qwen35_9b import ConceptLMQwen35V2, ConceptLMQwen35V2Config
 from .dense.dense import Dense
+from .dense.ncp_qwen35_dense import NCPQwen35Dense, NCPQwen35DenseConfig
 from .dense.qwen2 import Qwen2Dense7BConfig, Qwen2DenseConfig
 from .dense.qwen3 import Qwen3Dense0P6BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig, Qwen3DenseConfig
+from .dense.qwen3_5_text import Qwen3_5_VLTextDense2BConfig, Qwen3_5_VLTextDense9BConfig
 from .moe.deepseek_v3 import DeepSeekV3Config
 from .moe.glm52 import Glm52MoEConfig
-from .moe.glm53 import Glm53TextMoEConfig
 from .moe.gpt_oss import GptOss21BA3P6Config, GptOss117BA5P8Config, GptOssConfig
+from .moe.kimi_linear import KimiLinearConfig, KimiLinearK3TextConfig, KimiLinearTinyConfig
 from .moe.moe import BalancingLossConfig, MoE, MoEConfig, MoEModelOutputs, ZLossConfig
+from .moe.ncp_moe import ConceptLMQwen35MoE, ConceptLMQwen35MoEConfig, ConceptLMQwen35MoEGR, ConceptLMQwen35MoEGRConfig
 from .moe.qwen3 import Qwen3MoE30BA3Config, Qwen3MoEConfig, Qwen3MoEFoPEConfig
+from .moe.qwen3_5_gr import Qwen3_5_GRMoE, Qwen3_5_GRMoEConfig
+from .moe.qwen3_5_ncp import Qwen3_5_NCPMoE, Qwen3_5_NCPMoEConfig
+from .moe.qwen3_5_ncp_longcat import Qwen3_5_NCPLongCatMoEConfig, Qwen3_5_NCPMetaLongCatMoEConfig
+from .moe.qwen3_5_ncp_meta import Qwen3_5_NCPMetaMoE, Qwen3_5_NCPMetaMoEConfig
 
 
 model_mapping = {
@@ -43,6 +56,15 @@ model_mapping = {
     "internvl-3.5-30b-a3b-hf": InternVL3P5MoE30BA3Config(),
     "qwen3.5-vl-4b": Qwen3_5_VLDense4BConfig(),
     "glm-5.2": Glm52MoEConfig(),
+    "concept-olmo-stage2-v1": ConceptOlmoStage2V1Config(),
+    "conceptlm-qwen35-moe": ConceptLMQwen35MoEConfig(),
+    "conceptlm-qwen35-moe-gr": ConceptLMQwen35MoEGRConfig(),
+    "ncp-qwen35-dense": NCPQwen35DenseConfig(),
+    "qwen35-gr-moe": Qwen3_5_GRMoEConfig(),
+    "qwen35-ncp-gr-moe": Qwen3_5_NCPMoEConfig(),
+    "qwen35-ncp-meta-gr-moe": Qwen3_5_NCPMetaMoEConfig(),
+    "kimi-linear-tiny": KimiLinearTinyConfig(),
+    "kimi-k3-text": KimiLinearK3TextConfig(),
 }
 
 
@@ -69,13 +91,10 @@ def get_model_config_from_hf(model_path: Path):
         return DeepSeekV3Config.from_hf(model_path)
     elif cfg.model_type == "glm_moe_dsa":
         return Glm52MoEConfig.from_hf(model_path)
-    elif cfg.model_type == "glm5_next":
-        # `glm5_next` is the VL compose config's model_type; the pure-text config dispatched
-        # here only builds the language_model half (Glm53TextMoEConfig.from_hf reads the
-        # nested text_config directly). The vision/projector halves are F2's own classes,
-        # composed by Glm53BaseConfig for VL training -- get_model_config_from_hf only covers
-        # the text-only SFT path (design doc F6 point 2).
-        return Glm53TextMoEConfig.from_hf(model_path)
+    elif cfg.model_type in {"conceptlm_v22_vq", "ncp_olmo3"}:
+        return ConceptLMV22VQConfig.from_hf(model_path)
+    elif cfg.model_type in ("kimi_linear", "kimi_k3"):
+        return KimiLinearConfig.from_hf(model_path)
     else:
         raise ValueError(f"Unsupported model type: {cfg.model_type}")
 
@@ -89,7 +108,6 @@ __all__ = [
     "Qwen3MoEConfig",
     "Qwen3MoE30BA3Config",
     "Glm52MoEConfig",
-    "Glm53TextMoEConfig",
     "InternS1Config",
     "InternS1MiniConfig",
     "InternS1BaseConfig",
@@ -110,7 +128,6 @@ __all__ = [
     "GreedyRouterConfig",
     "Dense",
     "Qwen3VLMoE30BA3Config",
-    "Qwen3VLDense2BConfig",
     "Qwen3VLDense4BConfig",
     "Qwen3VLDense8BConfig",
     "Qwen3VLMoE235BA22Config",
@@ -119,4 +136,30 @@ __all__ = [
     "XTunerBaseModelConfig",
     "Qwen3_5_VLMoE35BA3Config",
     "Qwen3_5_VLDense4BConfig",
+    "ConceptLMQwen35MoE",
+    "ConceptLMQwen35MoEConfig",
+    "ConceptLMQwen35MoEGR",
+    "ConceptLMQwen35MoEGRConfig",
+    "ConceptLMV22VQ",
+    "ConceptLMV22VQConfig",
+    "ConceptOlmoStage2V1Config",
+    "ConceptLMQwen35",
+    "ConceptLMQwen35Config",
+    "NCPQwen35Dense",
+    "NCPQwen35DenseConfig",
+    "Qwen3_5_GRMoE",
+    "Qwen3_5_GRMoEConfig",
+    "Qwen3_5_NCPMoE",
+    "Qwen3_5_NCPMoEConfig",
+    "Qwen3_5_NCPMetaMoE",
+    "Qwen3_5_NCPMetaMoEConfig",
+    "Qwen3_5_NCPLongCatMoEConfig",
+    "Qwen3_5_NCPMetaLongCatMoEConfig",
+    "ConceptLMQwen35V2",
+    "ConceptLMQwen35V2Config",
+    "Qwen3_5_VLTextDense2BConfig",
+    "Qwen3_5_VLTextDense9BConfig",
+    "KimiLinearConfig",
+    "KimiLinearTinyConfig",
+    "KimiLinearK3TextConfig",
 ]

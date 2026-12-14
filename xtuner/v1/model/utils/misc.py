@@ -102,30 +102,30 @@ class ModelForwardExtraLogInfo(dict):
         # 当增加新的字段时，需要在这里添加相应的处理逻辑
         sum_keys = (
             "local_base_loss",
+            "reduced_ce_loss",
+            "reduced_logits_z_loss",
             "reduced_train_policy_ratio_abs_dev_sum",
             "reduced_train_policy_clip_low_count",
             "reduced_train_policy_clip_high_count",
             "reduced_train_policy_kl1_sum",
             "reduced_train_policy_kl3_sum",
             "reduced_train_policy_valid_count",
-            "reduced_distillation_kl_sum",
-            "reduced_distillation_abs_loss_sum",
-            "reduced_distillation_valid_count",
-            "reduced_opd_reverse_kl_sum",
-            "reduced_opd_abs_logprob_loss_sum",
-            "reduced_topk_opd_kl_sum",
-            "reduced_topk_opd_loss_sum",
-            "reduced_topk_opd_student_selected_mass_sum",
-            "reduced_topk_opd_teacher_selected_mass_sum",
-            "reduced_topk_opd_overlap_fraction_sum",
-            "reduced_topk_opd_valid_count",
+            # ConceptLM metrics arrive globally reduced per microbatch; summing
+            # over microbatches yields step totals.
+            "concept_vq_loss",
+            "concept_hlm_loss",
+            "concept_valid_targets",
         )
         max_keys = ("max_ratio", "reduced_train_policy_ratio_max")
         min_keys = ("reduced_train_policy_ratio_min",)
+        mean_keys = ("vq_loss", "hlm_loss", "ncp_loss")
         for keys, op in ((sum_keys, "sum"), (max_keys, "max"), (min_keys, "min")):
             for key in keys:
                 if key in self:
                     return_dict[key] = self._reduce_tensor(self[key], op).item()
+        for key in mean_keys:
+            if key in self:
+                return_dict[key] = self[key].float().mean().item()
         return return_dict
 
 

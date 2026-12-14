@@ -33,7 +33,6 @@ from .base_mllm_tokenize_fn import (
     load_image,
     replace_image_token,
 )
-from .image_data_uri import is_data_uri, load_image_data_uri
 from .qwen3_vl_utils import Qwen3VLOSSLoader, read_qwen3_vl_video
 from .qwenvl_rope2d import get_rope_index_3
 
@@ -570,17 +569,14 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
     def multi_modal_get_item(self, data_item: dict, media_root: str = "") -> QwenVL3DataItem:
         image_data_list = []
         for image_file in self._image_path:
-            if is_data_uri(image_file):
-                image = load_image_data_uri(image_file)
+            image_path_ = get_image_path(image_file, media_root)
+            if self.oss_loader is not None and "s3://" in image_path_:
+                img_str = self.oss_loader.client.get(image_path_)
+                buff = io.BytesIO(img_str)
+                image = Image.open(buff).convert("RGB")
             else:
-                image_path_ = get_image_path(image_file, media_root)
-                if self.oss_loader is not None and "s3://" in image_path_:
-                    img_str = self.oss_loader.client.get(image_path_)
-                    buff = io.BytesIO(img_str)
-                    image = Image.open(buff).convert("RGB")
-                else:
-                    assert "s3://" not in image_path_, "Please use oss_loader_cfg to load image from s3."
-                    image = load_image(image_path_)
+                assert "s3://" not in image_path_, "Please use oss_loader_cfg to load image from s3."
+                image = load_image(image_path_)
             image = apply_exif_orientation(image)
             image_data_list.append(image)
 
@@ -631,9 +627,6 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
                 torch.tensor(input_ids).unsqueeze(0),
                 spatial_merge_size=self.image_processor.merge_size,
                 image_grid_thw=grid_thw,
-                image_token_id=self.img_context_token_id,
-                video_token_id=self.video_context_token_id,
-                vision_start_token_id=self.img_start_token_id,
             )
 
         input_ids, labels, position_ids = self._truncated_data_item(input_ids, labels, position_ids)
@@ -934,10 +927,9 @@ class Qwen3VLTokenizeFunction(BaseMLLMTokenizeFunction):
             num_frames = len(image_list)
 
             # 前面保证了一定可以被 merge_size 整除，因此内部一定不会额外 padding
-            # Frames were sampled above; use the public API without sampling them again.
-            video_result = self.video_processor.preprocess(
+            video_result = self.video_processor._preprocess(
                 [video_data],
-                do_sample_frames=False,
+                size=self.size,
                 image_mean=tuple(self.video_processor.image_mean),
                 image_std=tuple(self.video_processor.image_std),
                 patch_size=self.video_processor.patch_size,

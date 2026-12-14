@@ -1,10 +1,10 @@
 from collections import defaultdict
-from typing import cast
+from typing import Literal, cast
 
 import torch
 import torch.distributed as dist
 from mmengine.dist import get_world_size
-from pydantic import BaseModel, ConfigDict, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.utils.hooks import RemovableHandle
@@ -47,14 +47,37 @@ class InternalMetrics(TypedDict, total=False):
     router_logits_mean: dict[str, float]
     attn_max_lse: dict[str, float]
     attn_max_logits: dict[str, float]
+    internal: dict[str, float]
+    engram: dict[str, float]
 
 
 internal_metrics_adapter = TypeAdapter(InternalMetrics)
 
 
 class InternalMetricsConfig(BaseModel):
+    """Optional model diagnostics; replay remains the compatible default.
+
+    Training mode samples the first, last, and interval updates without replay. Groups select zero-centered gain (A),
+    parameters/gradients (B), activations (C), attention internals (D), routing (E), KDA internals (F), and logits (H).
+    Parameter groups A/B support NCP and parallel layouts; activation groups currently require one intra-layer
+    microbatch and no SP, EP, or expert TP.
+    """
+
     model_config = ConfigDict(extra="forbid")
-    internal_metrics_interval: int | None = None
+    internal_metrics_interval: int | None = Field(default=None, ge=0)
+    collection_mode: Literal["replay", "training"] = "replay"
+    groups: tuple[Literal["A", "B", "C", "D", "E", "F", "H"], ...] = ("A", "B", "C", "D", "E", "F", "H")
+    stats: tuple[Literal["min", "max", "mean", "rms", "l1", "absmax", "norm"], ...] = (
+        "min",
+        "max",
+        "mean",
+        "rms",
+        "l1",
+        "absmax",
+        "norm",
+    )
+    monitor_moe_stability: bool = False
+    ngram_metrics_interval: int = Field(default=0, ge=0)
     monitor_weights_rms_norm: bool = True
     monitor_attn_logits_stats: bool = True
     monitor_gdn_stats: bool | None = None  # only applies to models w/ GDN
@@ -63,6 +86,12 @@ class InternalMetricsConfig(BaseModel):
 
     @model_validator(mode="after")
     def post_init(self):
+        if self.ngram_metrics_interval and self.collection_mode != "training":
+            raise ValueError("N-gram metrics require collection_mode='training'")
+        if self.collection_mode == "training":
+            if not self.groups:
+                self.internal_metrics_interval = None
+            return self
         monitoring_fields = [
             self.monitor_weights_rms_norm,
             self.monitor_gdn_stats,

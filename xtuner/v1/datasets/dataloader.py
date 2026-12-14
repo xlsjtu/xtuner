@@ -70,25 +70,16 @@ class Dataloader(torch.utils.data.DataLoader, BaseDataloader):
         self._init_total_samples = 0
         self._local_samples = 0
 
-    def will_consume_base_seed(self) -> bool:
-        """Report whether the next underlying iterator creation draws a base
-        seed.
-
-        XTuner's generator-based __iter__ defers PyTorch iterator creation until
-        next(). Check before that fetch. Persistent workers reuse the underlying
-        iterator across epochs without drawing another base seed.
-
-        Returns:
-            bool: Whether a new underlying iterator will consume a base seed.
-        """
-        # 首次创建或非 persistent 重建会抽取；persistent 跨 epoch 复用不重抽。
-        # Keep the dependency on PyTorch's private iterator state inside the loader.
-        return not self.persistent_workers or self._iterator is None
-
     def load_state_dict(self, state_dict: dict) -> None:
         sampler: ParallelSampler | LengthGroupedSampler | PresetSampler = self.sampler  # type: ignore[assignment]
         dataset = self.dataset
-        sampler_state = state_dict["sampler"]
+        sampler_state = dict(state_dict["sampler"])
+        consumed = int(state_dict["total_consumed_samples"])
+        saved_total_size = sampler_state.get("total_size", 0)
+        if consumed > 0 and saved_total_size and consumed % saved_total_size == 0 and sampler_state.get("step") == 0:
+            # Older checkpoints encoded an exhausted epoch as offset zero.
+            # Keep it exhausted so Trainer performs the normal epoch transition.
+            sampler_state["step"] = saved_total_size
 
         if not hasattr(sampler, "load_state_dict"):
             log_rank0.warning(f"Resuming from {type(sampler)} is risky.")
@@ -128,9 +119,18 @@ class Dataloader(torch.utils.data.DataLoader, BaseDataloader):
         # With num_workers > 0 the sampler is iterated ahead by DataLoader's prefetch queue,
         # so recording inside sampler.__iter__ would count too many samples. Instead we
         # increment local consumed exactly once per batch that reaches the caller.
-        for batch in super().__iter__():
-            self._local_samples += len(batch)
-            yield batch
+        # Initialize eagerly: Trainer restores checkpoint RNG after iter(loader).
+        # A generator method would defer PyTorch's base-seed draw until next().
+        iterator = super().__iter__()
+
+        def counted_batches():
+            for batch in iterator:
+                self._local_samples += sum(
+                    item.get("source_sample_count", 1) if isinstance(item, dict) else 1 for item in batch
+                )
+                yield batch
+
+        return counted_batches()
 
     # Streaming dataloader may not have `set_epoch` and `__len__` method, so we add here.
     def set_epoch(self, epoch: int) -> None:

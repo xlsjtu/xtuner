@@ -81,9 +81,10 @@ class BalancingLossContext(nn.Module):
         self.loss_cfg = loss_cfg
         self.loss_kwargs = loss_kwargs
         self._batch_size = 1
-        # Per-layer differentiable accumulator. tokens_per_expert is owned by AuxLossContext
-        # and passed in at finalize() time to avoid duplicate storage / duplicate all_reduce.
+        # Standard finalize receives total expert counts from AuxLossContext.
         self.routing_weights_sum_list: list[torch.Tensor] = []
+        # Batched callers retain per-sequence assignments for finalize_batches().
+        self.tokens_per_expert_list: list[torch.Tensor] = []
 
     @staticmethod
     def build_batches(
@@ -107,16 +108,113 @@ class BalancingLossContext(nn.Module):
         self,
         *,
         router_weights: torch.Tensor,
+        selected_experts: torch.Tensor | None = None,
     ) -> None:
         """Update the per-layer differentiable accumulator for balancing loss.
 
         Args:
             router_weights (torch.Tensor): Router weights with non-padding tokens already selected.
                 Shape: ``(non_pad, n_routed_experts)``.
+            selected_experts (torch.Tensor | None): Routed expert IDs for this sequence.
+                Batched callers provide them to preserve per-sequence counts. Defaults to None.
         """
         # router_weights.sum(dim=0) is [n_routed_experts]; sum's backward does not save the input
         # tensor, so the [non_pad, n_routed_experts] activation is not pinned by this accumulator.
         self.routing_weights_sum_list.append(router_weights.sum(dim=0))
+        if selected_experts is not None:
+            self.tokens_per_expert_list.append(
+                torch.histc(
+                    selected_experts.float(),
+                    bins=router_weights.shape[-1],
+                    min=0,
+                    max=router_weights.shape[-1],
+                ).to(torch.long)
+            )
+
+    @staticmethod
+    def accumulate_batches(
+        loss_ctx_list: list["BalancingLossContext"],
+        *,
+        router_weights: torch.Tensor,
+        selected_experts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Batch statistics for equal-length sequences with every position
+        valid.
+
+        Args:
+            loss_ctx_list (list[BalancingLossContext]): One independent context per sequence.
+            router_weights (torch.Tensor): Packed probabilities, shaped ``(sequences * length, experts)``.
+            selected_experts (torch.Tensor): Packed assignments, shaped ``(sequences * length, top_k)``.
+
+        Returns:
+            torch.Tensor: Total integer expert counts for this layer's load statistics.
+        """
+        batch = len(loss_ctx_list)
+        if router_weights.ndim != 2 or selected_experts.ndim != 2:
+            raise ValueError("Router probabilities and assignments must be two-dimensional")
+        if not batch or not router_weights.shape[0] or router_weights.shape[0] % batch:
+            raise ValueError("Batched balancing statistics require nonempty equal-length sequences")
+        if selected_experts.shape[0] != router_weights.shape[0]:
+            raise ValueError("Router probabilities and assignments must cover the same positions")
+        length, experts = router_weights.shape[0] // batch, router_weights.shape[-1]
+        weights = router_weights.float().reshape(batch, length, experts).sum(dim=1)
+        offsets = torch.arange(batch, device=selected_experts.device, dtype=selected_experts.dtype)[:, None, None]
+        assignments = selected_experts.reshape(batch, length, -1) + offsets * experts
+        counts = torch.histc(assignments.float(), bins=batch * experts, min=0, max=batch * experts)
+        counts = counts.reshape(batch, experts).to(torch.long)
+        for ctx, weight_sum, expert_counts in zip(loss_ctx_list, weights.unbind(), counts.unbind(), strict=True):
+            ctx.routing_weights_sum_list.append(weight_sum)
+            ctx.tokens_per_expert_list.append(expert_counts)
+        return counts.sum(dim=0)
+
+    @staticmethod
+    def finalize_batches(
+        loss_ctx_list: list["BalancingLossContext"],
+        *,
+        n_routed_experts: int,
+        num_experts_per_tok: int,
+    ) -> torch.Tensor:
+        """Compute each sequence's balancing loss, then sum with its calibrated
+        batch weight.
+
+        Args:
+            loss_ctx_list (list[BalancingLossContext]): One context per sequence, ordered by batch index.
+            n_routed_experts (int): Number of routed experts.
+            num_experts_per_tok (int): Number of experts selected per routed position.
+
+        Returns:
+            torch.Tensor: Sum of the per-sequence balancing losses divided by the context batch size.
+        """
+        if not loss_ctx_list:
+            raise ValueError("Sequence balancing requires at least one context")
+        first = loss_ctx_list[0]
+        layers = len(first.routing_weights_sum_list)
+        if not layers or any(
+            len(ctx.routing_weights_sum_list) != layers or len(ctx.tokens_per_expert_list) != layers
+            for ctx in loss_ctx_list
+        ):
+            raise ValueError("Each sequence must accumulate probabilities and assignments for the same layers")
+        if any(ctx.loss_cfg != first.loss_cfg or ctx.batch_size != first.batch_size for ctx in loss_ctx_list):
+            raise ValueError("Sequence balancing contexts must share a loss configuration and batch size")
+        weights = torch.stack(
+            [torch.stack(ctx.routing_weights_sum_list, dim=0) for ctx in loss_ctx_list], dim=1
+        )  # (layers, sequences, experts)
+        counts = torch.stack([torch.stack(ctx.tokens_per_expert_list, dim=0) for ctx in loss_ctx_list], dim=1)
+        for ctx in loss_ctx_list:
+            ctx.routing_weights_sum_list = []
+            ctx.tokens_per_expert_list = []
+
+        cfg = loss_ctx_list[0].loss_cfg
+        if cfg.balancing_loss_global_average and dist.is_initialized():
+            group = dist.group.WORLD
+            assert group is not None
+            weights = all_reduce_autograd(weights, "sum", group)
+            counts = all_reduce(counts, "sum", group)
+
+        assignments = counts.sum(dim=-1)
+        positions = (assignments // num_experts_per_tok).clamp_min(1)
+        loss = n_routed_experts * (counts * weights).sum(dim=-1) / assignments.clamp_min(1) / positions
+        return loss.sum() * cfg.balancing_loss_alpha / loss_ctx_list[0].batch_size
 
     def finalize(
         self,
@@ -136,13 +234,15 @@ class BalancingLossContext(nn.Module):
                 ``(num_layers, n_routed_experts)``. Used by the global-average branch.
             n_routed_experts (int): Number of routed experts.
             num_experts_per_tok (int): Number of experts selected per token.
-            non_pad_token (int): Number of non-padding tokens on this rank.
+            non_pad_token (int): Caller-provided token count, retained for compatibility.
+                Each layer is normalized by its own routed position count instead.
 
         Returns:
             torch.Tensor: Final balancing loss.
         """
         routing_weights_sum_list = self.routing_weights_sum_list
         self.routing_weights_sum_list = []
+        self.tokens_per_expert_list = []
         if self.loss_cfg.balancing_loss_alpha == 0 or not routing_weights_sum_list:
             return torch.tensor(0.0, device=tokens_per_expert_local.device, dtype=torch.float32)
 
@@ -155,13 +255,16 @@ class BalancingLossContext(nn.Module):
             seqlen_global = tokens_global // num_experts_per_tok
 
             routing_weights_sum_global = all_reduce_autograd(local_gating_sum, "sum", group)
-            routing_weights_mean_global = routing_weights_sum_global / seqlen_global.unsqueeze(-1)
-            scale_global = n_routed_experts / tokens_global
+            routing_weights_mean_global = routing_weights_sum_global / seqlen_global.clamp_min(1).unsqueeze(-1)
+            scale_global = n_routed_experts / tokens_global.clamp_min(1)
             tokens_per_expert_for_loss = tokens_per_expert_global
         else:
-            valid_tokens = max(non_pad_token, 1)
-            scale_global = n_routed_experts / (valid_tokens * num_experts_per_tok)
-            routing_weights_mean_global = local_gating_sum / valid_tokens
+            # NCP routes tokens in encoder/decoder but concepts in predictor.
+            # Recover each layer's position count from its actual assignments.
+            tokens_local = tokens_per_expert_local.sum(-1)
+            seqlen_local = tokens_local // num_experts_per_tok
+            scale_global = n_routed_experts / tokens_local.clamp_min(1)
+            routing_weights_mean_global = local_gating_sum / seqlen_local.clamp_min(1).unsqueeze(-1)
             tokens_per_expert_for_loss = tokens_per_expert_local
 
         loss = scale_global * (tokens_per_expert_for_loss * routing_weights_mean_global).sum(-1)

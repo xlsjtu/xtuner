@@ -1,0 +1,12 @@
+{
+  "repository": "https://github.com/Rubin-Wei/Megatron-LM-muon-nvidia",
+  "commit": "38292ff9e4258bb6f4200893d988dfdf5fcc96cb",
+  "source": "megatron/core/datasets/helpers.cpp",
+  "source_sha256": "043474c47cd83da51e329be1433b54964a4d3b4e1e4209f5703f1902c4f09da7",
+  "extracted_unmodified": [
+    "SegmentTree",
+    "obfd_core"
+  ],
+  "adaptation": "Validated int64 NumPy input, GIL release, compact CSR bins and remaining capacities instead of per-padding-token document markers. OGBFD is not included.",
+  "local_sha256": "51f60701c531ec793d421f7e113f24a6d58a77a5f679943260082acc80202248"
+}

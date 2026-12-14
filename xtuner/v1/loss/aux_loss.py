@@ -81,6 +81,16 @@ class AuxLossContext(nn.Module):
         self.num_experts_per_tok: int = num_experts_per_tok
         self._local_load_logits_list: list[torch.Tensor] = []
 
+    def accumulate_expert_counts(self, counts: torch.Tensor) -> None:
+        """Record exact counts already computed from this layer's assignments.
+
+        Args:
+            counts (torch.Tensor): Integer assignment counts, shaped ``(n_routed_experts,)``.
+        """
+        if counts.shape != (self.n_routed_experts,) or counts.dtype != torch.long:
+            raise ValueError("Expert counts must be one int64 value per routed expert")
+        self._local_load_logits_list.append(counts)
+
     def accumulate(
         self,
         *,
@@ -149,6 +159,13 @@ class AuxLossContext(nn.Module):
             hidden_states = AuxLossScaler.apply(hidden_states, z_loss_l)
 
         return hidden_states
+
+    def sum_micro_batch_expert_counts(self, micro_batch_size: int) -> None:
+        """Combine the last per-micro-batch count rows into one layer row."""
+        if micro_batch_size < 1 or len(self._local_load_logits_list) < micro_batch_size:
+            raise RuntimeError("Expert-count aggregation requires one row per micro-batch")
+        counts = self._local_load_logits_list[-micro_batch_size:]
+        self._local_load_logits_list[-micro_batch_size:] = [torch.stack(counts).sum(dim=0)]
 
     def finalize(
         self,

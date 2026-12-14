@@ -4,7 +4,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
 from shutil import rmtree
-from typing import Self, Sequence, cast
+from typing import Sequence, cast
 
 import torch
 import torch.distributed as dist
@@ -15,7 +15,7 @@ from torch.distributed.fsdp import (
     FSDPModule,
     MixedPrecisionPolicy,
 )
-from typing_extensions import override
+from typing_extensions import Self, override
 
 from xtuner.v1.config import FSDPConfig
 from xtuner.v1.loss import BaseLossContext
@@ -24,10 +24,7 @@ from xtuner.v1.model.base import (
     DEVICE_MODULE,
     AsyncHFSaveHandle,
     BatchForwardInfo,
-    DataBatchInfo,
-    ModelItem,
     ModelOutputs,
-    PreparedHFParams,
     XTunerBaseModelConfig,
 )
 from xtuner.v1.utils import get_device, get_logger, log_rank0
@@ -108,18 +105,15 @@ class BaseComposeModel(BaseModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
-        self.language_model.fully_shard(self.fsdp_config, materialize_device=materialize_device)
-        self.vision_tower.fully_shard(self.fsdp_config, materialize_device=materialize_device)
-        self.multi_modal_projector.fully_shard(self.fsdp_config, materialize_device=materialize_device)
+        self.language_model.fully_shard(self.fsdp_config)
+        self.vision_tower.fully_shard(self.fsdp_config)
+        self.multi_modal_projector.fully_shard(self.fsdp_config)
 
         # TODO: 判断其余模块是否已经被 fsdp 切分了
 
         mp_policy = MixedPrecisionPolicy(param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype)
-        self.precision.set_default_mp_policy(mp_policy)
 
         self.fsdp_mesh = init_world_mesh()
         # Note: 非常关键，不能删除这个 assert
@@ -127,6 +121,7 @@ class BaseComposeModel(BaseModel):
 
         self._fully_shard(
             mesh=self.fsdp_mesh,
+            mp_policy=mp_policy,
             reshard_after_forward=fsdp_config.reshard_after_forward,
             offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
         )
@@ -142,49 +137,18 @@ class BaseComposeModel(BaseModel):
             self.multi_modal_projector.set_modules_to_forward_prefetch([self.language_model])  # type: ignore
         self.language_model.set_modules_to_forward_prefetch([self.language_model.layers["0"]])  # type: ignore
 
-        self._to_empty_meta(materialize_device)
+        self._to_empty_meta()
         return self
 
-    def prepare_hf(  # type: ignore[override]
-        self, hf_path: str | Path, strict: bool = True
-    ) -> dict[str, PreparedHFParams]:
-        self._hf_path = Path(hf_path)
-        prepared = {
-            "language_model": self.language_model.prepare_hf(hf_path, strict=False),
-            "vision_tower": self.vision_tower.prepare_hf(hf_path, strict=False),
-            "multi_modal_projector": self.multi_modal_projector.prepare_hf(hf_path, strict=False),
-        }
-        if strict:
-            missing = set().union(*(item.missing_keys for item in prepared.values()))
-            if missing:
-                raise RuntimeError(f"Missing parameters from {hf_path}: {list(missing)}. ")
-        return prepared
-
-    def materialize_prepared_hf(  # type: ignore[override]
-        self,
-        prepared: dict[str, PreparedHFParams],
-        *,
-        device: torch.device | str = DEVICE,
-    ) -> None:
-        self.language_model.materialize_prepared_hf(prepared["language_model"], device=device)
-        self.vision_tower.materialize_prepared_hf(prepared["vision_tower"], device=device)
-        self.multi_modal_projector.materialize_prepared_hf(prepared["multi_modal_projector"], device=device)
-
-    def from_hf(
-        self,
-        hf_path: str | Path,
-        strict=True,
-        *,
-        load_device: torch.device | str | None = None,
-    ):
+    def from_hf(self, hf_path: str | Path, strict=True):
         self._hf_path = Path(hf_path)
 
         if isinstance(hf_path, Path):
             hf_path = str(hf_path)
 
-        _, _, missing_llm_keys = self.language_model.from_hf(hf_path, strict=False, load_device=load_device)
-        _, _, missing_vision_keys = self.vision_tower.from_hf(hf_path, strict=False, load_device=load_device)
-        _, _, missing_project_keys = self.multi_modal_projector.from_hf(hf_path, strict=False, load_device=load_device)
+        _, _, missing_llm_keys = self.language_model.from_hf(hf_path, strict=False)
+        _, _, missing_vision_keys = self.vision_tower.from_hf(hf_path, strict=False)
+        _, _, missing_project_keys = self.multi_modal_projector.from_hf(hf_path, strict=False)
 
         missing = missing_llm_keys | missing_vision_keys | missing_project_keys
         if strict:
@@ -206,7 +170,7 @@ class BaseComposeModel(BaseModel):
 
         if dist.get_rank() == 0:
             with open(hf_dir / "model.safetensors.index.json", "w") as f:
-                json.dump({"weight_map": weight_map_dict}, f, indent=4)
+                json.dump({"weight_map": weight_map_dict, "metadata": {}}, f, indent=4)
         dist.barrier()
 
     def async_save_hf(
@@ -325,19 +289,11 @@ class BaseComposeModel(BaseModel):
                 tensors[name] = cached_tensor
             module._write_hf_save_plan({"hf_dir": hf_dir, "save_tasks": [(filename, tensors)]})
 
-    def pre_micro_batch_forward(self, data_batches: Sequence[ModelItem]) -> DataBatchInfo:
-        return self.language_model.pre_micro_batch_forward(data_batches)
-
     def post_micro_batch_forward(self, batch_outputs: Sequence[ModelOutputs]) -> BatchForwardInfo:
         return self.language_model.post_micro_batch_forward(batch_outputs)
 
     def scale_and_reduce_grad(self):
-        # Every sub-model plus the compose root's own declarations: before this, only the language
-        # model was forwarded, so a pinned vision/projector parameter had no owner to reduce it.
         self.language_model.scale_and_reduce_grad()
-        self.vision_tower.scale_and_reduce_grad()
-        self.multi_modal_projector.scale_and_reduce_grad()
-        super().scale_and_reduce_grad()
 
     @override
     def build_loss_ctx_batch(  # type: ignore[override]

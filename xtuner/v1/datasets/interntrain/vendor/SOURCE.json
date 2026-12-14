@@ -1,0 +1,25 @@
+{
+  "repository": "https://github.com/Liu-yuliang/megatron_ncp_qwen35",
+  "commit": "225f52e097f1d7c4e1cb6f80b2047e11547d3dd3",
+  "files": {
+    "indexed_jsonl.py": {
+      "source": "examples/conceptlm/ycsong_indexed_jsonl.py",
+      "source_sha256": "80914b9405a923f0c9af6f68ec36656c480bbf784b5b7a32a31e85395ef572ba",
+      "sha256": "0e90c17b6d1657135ced13b8bc3c7a7406cc7c800fe7e105f80f83ed18dc91b3",
+      "changes": "D native base compatibility close/finally cleanup and formatting; index/rank/cursor algorithm retained; post-port guarded cache validation and metadata failure diagnostics; frozen experiments retain their original SOURCE.json and exact input manifests; repository formatting only (2026-11-21 CI cleanup)",
+      "initial_port_sha256": "1dc95995a86d6d81471870bb9130864fafb76112fb48b9d98d0570b89d60242f"
+    },
+    "vendor/streaming_iterator.py": {
+      "source": "examples/conceptlm/internlm_streaming_iterator.py",
+      "source_sha256": "a178877b57c1d8ed4df081dc511ea826858cdb8d98741365f1810b5fa835f987",
+      "sha256": "828751e8c8039888903c6f7e691f25a06fdf638f4068a207a4f9848de01da7a6",
+      "changes": "byte-identical; repository formatting only (2026-11-21 CI cleanup)"
+    },
+    "vendor/weighted_dataset.py": {
+      "source": "internlm/data/streaming/weighted_dataset.py",
+      "source_sha256": "b8071f882f73fc9e80dac37fa77c65db17a071577fd1197a72f77c03d90b2940",
+      "sha256": "5fd71d25fdc5d73f5a31eaf8c4838dacfc7f5a245ac1f1b99ff5ce42b9638f9c",
+      "changes": "Native packed_dataset import binding, explicit cursor/iterator state types and repository formatting; sampling/resume algorithms unchanged; worker_resume_states keyed by integer worker ID; legacy resume comment scoped to cursor_deltas=False"
+    }
+  }
+}

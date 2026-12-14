@@ -278,9 +278,11 @@ class ProberList:
             prober_cls.record_tensor(tensor, name)
 
     ############################# wrappers for forward hooks #################################
+    # Keep compile implementation metadata off outer wrappers so Dynamo cannot
+    # bypass prober hooks by treating them as the original compiled callable.
     @classmethod
     def wrap_embedding_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             ProberList.before_embed_tokens(name, args[0])
             hidden_states = forward(*args, **kwargs)
@@ -291,7 +293,7 @@ class ProberList:
 
     @classmethod
     def wrap_rotary_emb_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             x, position_ids = args[0], args[1]
             ProberList.before_rotary_emb(name, x, position_ids)
@@ -304,7 +306,7 @@ class ProberList:
 
     @classmethod
     def wrap_decoder_layer_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             if len(args) >= 1:
                 hidden_states = args[0]
@@ -325,7 +327,7 @@ class ProberList:
 
     @classmethod
     def wrap_rms_norm_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             if len(args) >= 1:
                 hidden_states = args[0]
@@ -340,7 +342,7 @@ class ProberList:
 
     @classmethod
     def wrap_linear_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             input = args[0] if args else kwargs["input"]
             ProberList.before_linear(name, input)
@@ -352,7 +354,7 @@ class ProberList:
 
     @classmethod
     def wrap_moe_mlp_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             x = args[0] if args else kwargs["x"]
             ProberList.before_moe_mlp(name, x)
@@ -364,7 +366,7 @@ class ProberList:
 
     @classmethod
     def wrap_attention_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             if len(args) >= 1:
                 hidden_states = args[0]
@@ -383,7 +385,7 @@ class ProberList:
 
     @classmethod
     def wrap_causal_conv1d_fn(cls, fn: Callable, name: str) -> Callable:
-        @functools.wraps(fn)
+        @functools.wraps(fn, updated=())
         def wrapped(*args, **kwargs):
             x = kwargs.get("x", args[0] if args else None)
             ProberList.before_causal_conv1d(name, x)
@@ -395,7 +397,7 @@ class ProberList:
 
     @classmethod
     def wrap_chunk_gated_delta_rule(cls, fn: Callable, name: str) -> Callable:
-        @functools.wraps(fn)
+        @functools.wraps(fn, updated=())
         def wrapped(*args, **kwargs):
             q = args[0] if len(args) > 0 else kwargs.get("q")
             k = args[1] if len(args) > 1 else kwargs.get("k")
@@ -411,7 +413,7 @@ class ProberList:
 
     @classmethod
     def wrap_fused_rms_norm_gated_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             x = args[0] if args else kwargs["x"]
             g = args[1] if len(args) > 1 else kwargs.get("g")
@@ -424,7 +426,7 @@ class ProberList:
 
     @classmethod
     def wrap_moe_gate_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             if len(args) >= 1:
                 hidden_states = args[0]
@@ -439,7 +441,7 @@ class ProberList:
 
     @classmethod
     def wrap_moe_block_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             if len(args) >= 1:
                 hidden_states = args[0]
@@ -458,7 +460,7 @@ class ProberList:
 
     @classmethod
     def wrap_lm_head_forward(cls, forward: Callable, name: str):
-        @functools.wraps(forward)
+        @functools.wraps(forward, updated=())
         def wrapped_forward(self, *args, **kwargs):
             if len(args) >= 1:
                 hidden_states = args[0]

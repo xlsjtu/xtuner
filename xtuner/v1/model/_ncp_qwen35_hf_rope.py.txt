@@ -1,0 +1,73 @@
+# NCP_YARN_EXPORT_V1
+# This snippet is embedded in the standalone HF model at export time. Its
+# imports (math, lru_cache, torch, Tensor) are already provided by that model.
+
+
+@lru_cache(maxsize=32)
+def _ncp_hf_rope_frequencies(
+    base: float,
+    width: int,
+    factor: float,
+    original_max: int,
+    beta_fast: float,
+    beta_slow: float,
+    truncate: bool,
+    attention_factor: float,
+    device: torch.device,
+) -> tuple[Tensor, float]:
+    frequencies = base ** (torch.arange(0, width, 2, device=device, dtype=torch.float32) / width)
+    extrapolated = 1.0 / frequencies
+    if factor == 1.0:
+        return extrapolated, attention_factor
+    low = width * math.log(original_max / (beta_fast * 2 * math.pi)) / (2 * math.log(base))
+    high = width * math.log(original_max / (beta_slow * 2 * math.pi)) / (2 * math.log(base))
+    if truncate:
+        low, high = math.floor(low), math.ceil(high)
+    low, high = max(low, 0), min(high, width - 1)
+    if low == high:
+        high += 0.001
+    ramp = ((torch.arange(width // 2, device=device, dtype=torch.float32) - low) / (high - low)).clamp(0, 1)
+    extrapolation_weight = 1 - ramp
+    interpolated = 1.0 / (factor * frequencies)
+    return interpolated * (1 - extrapolation_weight) + extrapolated * extrapolation_weight, attention_factor
+
+
+def _apply_partial_rope(x: Tensor, positions: Tensor, config: NCPQwen35V2Config) -> Tensor:
+    width = int(config.qk_pos_emb_head_dim * config.mla_rotary_percent)
+    if width <= 0 or width % 2:
+        raise ValueError("MLA rotary width must be positive and even")
+    parameters = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+    rope_type = parameters.get("rope_type", parameters.get("type", "default"))
+    if rope_type not in {"default", "yarn"}:
+        raise ValueError(f"Unsupported NCP MLA rope_type: {rope_type}")
+    factor, original_max, beta_fast, beta_slow, truncate, scaling = 1.0, 8192, 32.0, 1.0, True, 1.0
+    if rope_type == "yarn":
+        factor = float(parameters["factor"])
+        original_max = int(parameters["original_max_position_embeddings"])
+        if factor < 1 or original_max <= 0:
+            raise ValueError("YaRN requires factor >= 1 and a positive original window")
+        beta_fast = float(parameters.get("beta_fast") or 32.0)
+        beta_slow = float(parameters.get("beta_slow") or 1.0)
+        truncate = bool(parameters.get("truncate", True))
+        mscale, mscale_all_dim = parameters.get("mscale"), parameters.get("mscale_all_dim")
+        scaling = parameters.get("attention_factor")
+        if scaling is None:
+            if mscale and mscale_all_dim:
+                scaling = (1 + 0.1 * float(mscale) * math.log(factor)) / (
+                    1 + 0.1 * float(mscale_all_dim) * math.log(factor)
+                )
+            else:
+                scaling = 1 + 0.1 * math.log(factor)
+    # The positional MLA slice is already 64 dimensions (a quarter of Q/K).
+    # Applying partial_rotary_factor=0.25 to this slice again would be wrong.
+    inv_freq, scaling = _ncp_hf_rope_frequencies(
+        float(config.rotary_base), width, factor, original_max, beta_fast, beta_slow, truncate,
+        float(scaling), x.device,
+    )
+    phase = positions.float().unsqueeze(-1) * inv_freq
+    phase = torch.cat((phase, phase), dim=-1).unsqueeze(-2)
+    part = x[..., :width]
+    part = torch.cat((part[..., 0::2], part[..., 1::2]), dim=-1)
+    first, second = part.chunk(2, dim=-1)
+    rotated = (part * phase.cos().to(x.dtype) + torch.cat((-second, first), dim=-1) * phase.sin().to(x.dtype)) * scaling
+    return torch.cat((rotated, x[..., width:]), dim=-1)

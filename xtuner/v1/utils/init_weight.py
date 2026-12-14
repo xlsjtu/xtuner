@@ -56,27 +56,27 @@ def default_init_weights(module: nn.Module) -> set[str]:
         seen.add(id(module))
 
     def _default_init_atom(name: str, module: nn.Module):
-        # A module that knows how to initialize its own parameters wins: the `.weight`/`.bias`
-        # fallback below cannot reach anything named otherwise (mHC's `hc_*`, KDA's `A_log` /
-        # `dt_bias`, the KPool indexer's `index_kpool_compress_*`), and would report them as
-        # uninitialized. Only the module's *own* parameters are claimed here; children are still
-        # traversed. The traversal root is excluded because `BaseModel.init_weights` and the
-        # per-model ones implement themselves *by* calling this function -- delegating there
-        # would recurse forever.
-        own_init = getattr(module, "init_weights", None)
-        if name != "" and callable(own_init):
-            own_init()
+        extra_init = getattr(module, "init_extra_weights", None)
+        if callable(extra_init):
+            extra_params = extra_init()
             initialized_params.update(
-                clean_param_name(f"{name}.{p_name}") for p_name, _ in module.named_parameters(recurse=False)
+                clean_param_name(f"{name}.{param_name}" if name else param_name) for param_name in extra_params
             )
-            return
 
-        if hasattr(module, "bias") and module.bias is not None:
+        if (
+            hasattr(module, "bias")
+            and module.bias is not None
+            and clean_param_name(f"{name}.bias" if name else "bias") not in initialized_params
+        ):
             bias = cast(torch.Tensor, module.bias)
             init_params(bias, nn.init.zeros_)
             initialized_params.add(clean_param_name(f"{name}.bias"))
 
-        if hasattr(module, "weight") and module.weight is not None:
+        if (
+            hasattr(module, "weight")
+            and module.weight is not None
+            and clean_param_name(f"{name}.weight" if name else "weight") not in initialized_params
+        ):
             weight = cast(torch.Tensor, module.weight)
             if "norm" in name:
                 if getattr(module, "zero_centered", False):

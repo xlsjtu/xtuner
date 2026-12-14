@@ -1,6 +1,6 @@
 """Multi-Token Prediction (MTP) Layer implementation."""
 
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 import torch.nn as nn
@@ -85,8 +85,7 @@ class MTPLayer(nn.Module):
 
     def forward(
         self,
-        hidden_states: torch.Tensor | list[torch.Tensor],
-        *,
+        *hidden_states: torch.Tensor | list[torch.Tensor],
         future_embeddings: torch.Tensor | list[torch.Tensor],
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | list[tuple[torch.Tensor, torch.Tensor]],
         seq_ctx: SequenceContext | list[SequenceContext],
@@ -111,7 +110,14 @@ class MTPLayer(nn.Module):
             MoEDecoderLayerOutput | MoEDecoderLayerMicroBatchOutput: The wrapped decoder layer's
             outputs with the MTP final layernorm applied to the hidden states.
         """
-        if not isinstance(hidden_states, list):
+        if len(hidden_states) == 1 and isinstance(hidden_states[0], list):
+            normalized_hidden_states: tuple[torch.Tensor, ...] = tuple(hidden_states[0])
+        else:
+            normalized_hidden_states = tuple(cast(torch.Tensor, hidden) for hidden in hidden_states)
+        if not normalized_hidden_states:
+            raise ValueError("MTPLayer requires at least one hidden-state tensor")
+
+        if len(normalized_hidden_states) == 1:
             assert isinstance(future_embeddings, torch.Tensor), (
                 "future_embeddings should be a Tensor in single-microbatch mode"
             )
@@ -122,7 +128,7 @@ class MTPLayer(nn.Module):
                 "position_embeddings should be a (cos, sin) tuple in single-microbatch mode"
             )
             return self._forward(
-                hidden_states=hidden_states,
+                hidden_states=normalized_hidden_states[0],
                 future_embeddings=future_embeddings,
                 position_embeddings=position_embeddings,
                 seq_ctx=seq_ctx,
@@ -138,7 +144,7 @@ class MTPLayer(nn.Module):
             "position_embeddings should be a list aligned with hidden_states in multi-microbatch mode"
         )
         return self._micro_batch_forward(
-            hidden_states_list=hidden_states,
+            hidden_states_list=list(normalized_hidden_states),
             future_embeddings_list=future_embeddings,
             position_embeddings_list=position_embeddings,
             seq_ctx_list=seq_ctx,
@@ -153,16 +159,30 @@ class MTPLayer(nn.Module):
     ) -> MoEDecoderLayerOutput:
         projected = self._preprocess(hidden_states=hidden_states, future_embeddings=future_embeddings)
 
-        layer_results: MoEDecoderLayerOutput = self.decoder_layer(
+        layer_outputs = self.decoder_layer(
             projected,
             position_embeddings=position_embeddings,
             seq_ctx=seq_ctx,
         )
+
+        if isinstance(layer_outputs, torch.Tensor):
+            hidden_states = layer_outputs
+            empty = hidden_states.new_empty(0)
+            router_results, router_weights, router_topk_ids = empty, empty, empty
+        elif isinstance(layer_outputs, dict):
+            hidden_states = layer_outputs["hidden_states"]
+            router_results = layer_outputs["router_logits"]
+            router_weights = layer_outputs["router_weights"]
+            router_topk_ids = layer_outputs["router_topk_ids"]
+        else:
+            hidden_states, router_results, router_weights, router_topk_ids = layer_outputs
+
+        hidden_states = self.final_layernorm(hidden_states)
         return {
-            "hidden_states": self.final_layernorm(layer_results["hidden_states"]),
-            "router_logits": layer_results["router_logits"],
-            "router_weights": layer_results["router_weights"],
-            "router_topk_ids": layer_results["router_topk_ids"],
+            "hidden_states": hidden_states,
+            "router_logits": router_results,
+            "router_weights": router_weights,
+            "router_topk_ids": router_topk_ids,
         }
 
     def _micro_batch_forward(
@@ -174,6 +194,7 @@ class MTPLayer(nn.Module):
         seq_ctx_list: list[SequenceContext],
     ) -> MoEDecoderLayerMicroBatchOutput:
         n = len(hidden_states_list)
+        assert n > 0, "MTP micro-batch input cannot be empty"
         assert len(future_embeddings_list) == n and len(position_embeddings_list) == n and len(seq_ctx_list) == n, (
             "All per-microbatch inputs must share the same length"
         )
@@ -184,16 +205,39 @@ class MTPLayer(nn.Module):
             self._preprocess(hidden_states=h, future_embeddings=e)
             for h, e in zip(hidden_states_list, future_embeddings_list)
         ]
-        layer_results: MoEDecoderLayerMicroBatchOutput = self.decoder_layer(
+        layer_results = self.decoder_layer(
             projected_list,
             position_embeddings=position_embeddings_list,
             seq_ctx=seq_ctx_list,
         )
+        if isinstance(layer_results, dict):
+            hidden_out = [self.final_layernorm(h) for h in layer_results["hidden_states"]]
+            router_logits = layer_results["router_logits"]
+            router_weights = layer_results["router_weights"]
+            router_topk_ids = layer_results["router_topk_ids"]
+        else:
+            assert isinstance(layer_results, tuple)
+            if len(layer_results) == n:
+                hidden_out = [self.final_layernorm(h) for h in layer_results]
+                empty = hidden_out[0].new_empty(0)
+                router_logits = [empty] * n
+                router_weights = [empty] * n
+                router_topk_ids = [empty] * n
+            else:
+                assert len(layer_results) == 4 * n, (
+                    "Multi-microbatch MTP requires the wrapped decoder layer to return either "
+                    f"{n} dense outputs or {4 * n} MoE outputs, got {len(layer_results)}"
+                )
+                hidden_out = [self.final_layernorm(h) for h in layer_results[:n]]
+                router_logits = list(layer_results[n : 2 * n])
+                router_weights = list(layer_results[2 * n : 3 * n])
+                router_topk_ids = list(layer_results[3 * n :])
+
         return {
-            "hidden_states": [self.final_layernorm(hidden) for hidden in layer_results["hidden_states"]],
-            "router_logits": layer_results["router_logits"],
-            "router_weights": layer_results["router_weights"],
-            "router_topk_ids": layer_results["router_topk_ids"],
+            "hidden_states": hidden_out,
+            "router_logits": router_logits,
+            "router_weights": router_weights,
+            "router_topk_ids": router_topk_ids,
         }
 
     def _preprocess(

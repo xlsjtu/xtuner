@@ -1,5 +1,5 @@
 import types
-from typing import cast, Self
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -12,7 +12,7 @@ from xtuner.v1.model import TorchCompileOption, DEFAULT_FLOAT8_CFG
 from xtuner.v1.loss.utils import sp_split
 
 from .modeling_vision import init_world_mesh
-from typing_extensions import override
+from typing_extensions import Self, override
 from xtuner.v1.config import FSDPConfig
 from .intern_s1_config import InternS1BaseConfig
 from xtuner.v1.float8.float8_handler import Float8Handler
@@ -63,13 +63,11 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
     def fully_shard(
         self,
         fsdp_config: FSDPConfig,
-        *,
-        materialize_device: torch.device | str | None = None,
     ) -> Self:
         self.fsdp_config = fsdp_config
-        self.language_model.fully_shard(self.fsdp_config, materialize_device=materialize_device)
-        self.vision_tower.fully_shard(self.fsdp_config, materialize_device=materialize_device)
-        self.multi_modal_projector.fully_shard(self.fsdp_config, materialize_device=materialize_device)
+        self.language_model.fully_shard(self.fsdp_config)
+        self.vision_tower.fully_shard(self.fsdp_config)
+        self.multi_modal_projector.fully_shard(self.fsdp_config)
         # TODO: 判断其余模块是否已经被 fsdp 切分了
 
         # NOTE: 暂时只能在这个地方进行 checkpoint_wrapper
@@ -80,7 +78,6 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
         mp_policy = MixedPrecisionPolicy(
             param_dtype=fsdp_config.param_dtype, reduce_dtype=fsdp_config.reduce_dtype
         )
-        self.precision.set_default_mp_policy(mp_policy)
 
         self.fsdp_mesh = init_world_mesh()
         # Note: 非常关键，不能删除这个 assert
@@ -88,6 +85,7 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
 
         self._fully_shard(
             mesh=self.fsdp_mesh,
+            mp_policy=mp_policy,
             reshard_after_forward=fsdp_config.reshard_after_forward,
             offload_policy=CPUOffloadPolicy() if fsdp_config.cpu_offload else None,
         )
@@ -99,7 +97,7 @@ class InternS1ForConditionalGeneration(BaseComposeModel):
         self.multi_modal_projector.set_modules_to_forward_prefetch([self.language_model])  # type: ignore
         self.language_model.set_modules_to_forward_prefetch([self.language_model.layers["0"]])  # type: ignore
 
-        self._to_empty_meta(materialize_device)
+        self._to_empty_meta()
         return self
 
     def extract_feature(self, pixel_values):
