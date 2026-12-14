@@ -47,9 +47,9 @@ __all__ = [
 import torch
 
 from xtuner.v1.utils import get_device
-from critic_loss import CriticLossConfig, CriticLossContext, CriticLossKwargs
-from mtp_loss import MTPE2ETVLossContext
-from rl_loss import TopKLogProbConfig, TopKLogProbContext
+from .critic_loss import CriticLossConfig, CriticLossContext, CriticLossKwargs
+from .mtp_loss import MTPE2ETVLossContext
+from .rl_loss import TopKLogProbConfig, TopKLogProbContext
 
 
 if get_device() == "cuda":

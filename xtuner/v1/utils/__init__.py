@@ -26,8 +26,8 @@ from .profile import profile_time, profile_time_and_memory, timer, timer_logger
 from .state import ForwardState
 from .type_helper import copy_method_signature, copy_signature, ray_method
 from .update_weights_utils import monkey_unpatch_torch_reductions
-from device import get_device_memory_stats
-from dtensor import is_sharded_placement
+from .device import get_device_memory_stats
+from .dtensor import is_sharded_placement
 
 
 IGNORE_INDEX = -100
