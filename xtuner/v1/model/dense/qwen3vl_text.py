@@ -9,7 +9,7 @@ from xtuner.v1.model.base import ModelOutputs
 from xtuner.v1.module.residual.mudd import Qwen35MUDDState
 
 from .dense import DenseModelOutputs
-from .qwen3 import Qwen3Dense, Qwen3Dense4BConfig, Qwen3Dense8BConfig
+from .qwen3 import Qwen3Dense, Qwen3Dense2BConfig, Qwen3Dense4BConfig, Qwen3Dense8BConfig
 
 
 class Qwen3VLTextDense(Qwen3Dense):
@@ -117,6 +117,11 @@ class Qwen3VLTextDense(Qwen3Dense):
             output["mtp_loss"] = mtp_loss
 
         return DenseModelOutputs(**output)
+
+
+class Qwen3VLTextDense2BConfig(Qwen3Dense2BConfig):
+    def build(self) -> Qwen3VLTextDense:
+        return Qwen3VLTextDense(self)
 
 
 class Qwen3VLTextDense4BConfig(Qwen3Dense4BConfig):
