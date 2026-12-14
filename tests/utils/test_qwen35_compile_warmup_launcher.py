@@ -51,7 +51,7 @@ class TestCompileWarmupLauncher:
             }
         )
         if stages == "2":
-            env["START_STAGE2_FROM"] = "/mnt/shared-storage-user/linzhouhan/kyyang/dry-parent"
+            env["START_STAGE2_FROM"] = "/data/dry-parent"
         env.update(overrides or {})
         result = subprocess.run(["bash", str(WORKER)], env=env, capture_output=True, text=True, timeout=20)
         if check:

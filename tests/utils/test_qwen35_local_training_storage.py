@@ -21,7 +21,7 @@ class TestLocalTrainingStorage:
         namespace["_validate_training_output"](Path(path), backend, world_size)
 
     def test_local_backend_accepts_existing_mount(self) -> None:
-        self._validate("/mnt/shared-storage-user/llmrazor-share/heqiushi/stage1-test", "local")
+        self._validate("/data/heqiushi/stage1-test", "local")
 
     @pytest.mark.parametrize("path", ["relative/output", "/", "/tmp/run/../other"])
     def test_local_backend_rejects_invalid_output(self, path: str) -> None:
@@ -32,7 +32,5 @@ class TestLocalTrainingStorage:
         with pytest.raises(ValueError, match="eight GPUs"):
             self._validate("/tmp/stage1-test", "local", 16)
 
-    def test_scheduler_backend_still_requires_formal_storage(self) -> None:
-        with pytest.raises(ValueError, match="linzhouhan/kyyang"):
-            self._validate("/mnt/shared-storage-user/llmrazor-share/heqiushi/stage1-test", "rjob")
-        self._validate("/mnt/shared-storage-user/linzhouhan/kyyang/stage1-test", "rjob", 64)
+    def test_scheduler_backend_accepts_absolute_path(self) -> None:
+        self._validate("/data/kyyang/stage1-test", "rjob", 64)

@@ -8,9 +8,10 @@ export NODE_RANK="${NODE_RANK:-${KUBEBRAIN_REPLICA:-0}}"
 export RUN_MASTER_PORT="${RUN_MASTER_PORT:-31813}"
 export NCP_STAGES="${NCP_STAGES:-1,2}"
 export PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python}"
-export FLA_SITE="${FLA_SITE:-/mnt/shared-storage-gpfs2/plm-gpfs/kyyang/qwen35_h_temp_sweep_20261027/.runtime-image-py312-fla051/site-packages}"
-export INIT_CHECKPOINT="${INIT_CHECKPOINT:-/mnt/shared-storage-user/linzhouhan/kyyang/hf_ckpts/ncp_qwen35_v3_step475k_traininit}"
-data_root=/mnt/shared-storage-user/linzhouhan/kyyang/longctx_40b/ncp_40b_two_stage_v1/data/packed
+# Optional: extra site-packages dir for a pinned fla-core/tilelang wheel set.
+export FLA_SITE="${FLA_SITE:-}"
+export INIT_CHECKPOINT="${INIT_CHECKPOINT:?set INIT_CHECKPOINT to the base HF checkpoint dir}"
+data_root="${DATA_ROOT:?set DATA_ROOT to the packed dataset root}"
 export STAGE1_DATA="${STAGE1_DATA:-$data_root/64k-s0-stage1-v1}"
 export STAGE2_DATA="${STAGE2_DATA:-$data_root/256k-s0-stage2-v1}"
 fail() { echo "worker: $*" >&2; exit 2; }
@@ -46,13 +47,13 @@ if [[ -n "${START_STAGE2_FROM:-}" && "$NCP_STAGES" != 2 ]]; then
 fi
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
   export RUN_ID="${RUN_ID:-longctx-dry-run}"
-  export RUN_DIR="${RUN_DIR:-/mnt/shared-storage-user/linzhouhan/kyyang/xtuner_runs/$RUN_ID}"
+  export RUN_DIR="${RUN_DIR:-./outputs/$RUN_ID}"
   export MASTER_ADDR="${MASTER_ADDR:-<master-address>}"
 else
   : "${RUN_ID:?}" "${RUN_DIR:?}" "${MASTER_ADDR:?}"
 fi
 export OUTPUT_ROOT="${OUTPUT_ROOT:-$RUN_DIR}"
-case "$OUTPUT_ROOT" in /mnt/shared-storage-user/linzhouhan/kyyang/*|/mnt/shared-storage-user/zhongxiaolong/*|/mnt/shared-storage-user/llmrazor-share/*) ;; *) fail 'OUTPUT_ROOT must use approved storage' ;; esac
+:
 common_gbs="${GLOBAL_BATCH_SIZE:-}"
 common_sp="${SP_SIZE:-}"
 common_reshard="${RESHARD_AFTER_FORWARD:-}"

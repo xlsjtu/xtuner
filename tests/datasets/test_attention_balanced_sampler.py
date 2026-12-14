@@ -190,7 +190,7 @@ def test_recipe_enables_attention_balance(monkeypatch, tmp_path, stage):
     monkeypatch.setenv("NCP_STAGE", str(stage))
     monkeypatch.setenv("NCP_MODEL_PATH", str(tmp_path / "checkpoint"))
     monkeypatch.setenv("NCP_PACK_PATH", str(tmp_path / "pack"))
-    monkeypatch.setenv("WORK_DIR", "/mnt/shared-storage-user/linzhouhan/kyyang/test")
+    monkeypatch.setenv("WORK_DIR", "/tmp/xtuner-sampler-test")
     monkeypatch.setenv("TOTAL_STEP", "6")
     monkeypatch.setenv("MUON_CPU_PREFLIGHT", "1")
     recipe = Path(__file__).resolve().parents[2] / "examples/v1/config/ncp_qwen35_v3_muon_self475k_s1s2.py"

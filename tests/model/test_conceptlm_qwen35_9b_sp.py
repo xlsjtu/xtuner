@@ -34,7 +34,7 @@ from xtuner.v1.module.rms_norm.concept_qwen35 import (
 
 
 DEFAULT_CHECKPOINT = Path(
-    "/mnt/shared-storage-user/llmrazor-share/heqiushi/ncp/qwen35/"
+    "/data/ncp-qwen35/"
     "ncp_qwen35_v2_2551e48_iter0000002_hf"
 )
 CHECKPOINT = Path(os.environ.get("NCP_QWEN35_V2_PATH", DEFAULT_CHECKPOINT))

@@ -54,8 +54,6 @@ def _validate_training_output(work_dir: Path, backend: str, world_size: int) -> 
     if backend == "local":
         if world_size != 8 or not work_dir.is_absolute() or ".." in work_dir.parts or work_dir == Path("/"):
             raise ValueError("Local training requires eight GPUs and an absolute non-root output directory")
-    elif not (work_dir.resolve().is_relative_to("/mnt/shared-storage-user/linzhouhan/kyyang") or work_dir.resolve().is_relative_to("/mnt/shared-storage-user/zhongxiaolong") or work_dir.resolve().is_relative_to("/mnt/shared-storage-user/llmrazor-share")):
-        raise ValueError("Training outputs must be on linzhouhan/kyyang storage")
 
 
 stage = int(os.environ["NCP_STAGE"])
@@ -90,21 +88,10 @@ rope_parameters_cfg = RopeParametersConfig(
 
 # The worker selects the stage initialization; checkpoint guards below validate it.
 MODEL_PATH = Path(_required_env("NCP_MODEL_PATH"))
-PACK_PATH = Path(
-    os.environ.get(
-        "NCP_PACK_PATH",
-        "/mnt/shared-storage-user/linzhouhan/kyyang/longctx_40b/"
-        "ncp_40b_two_stage_v1/data/packed/256k-s0-stage2-v1",
-    )
-)
+PACK_PATH = Path(_required_env("NCP_PACK_PATH"))
 if SEQUENCE_LENGTH == 65_536 and not os.environ.get("NCP_PACK_PATH"):
     raise ValueError("64K requires an explicit NCP_PACK_PATH")
-WORK_DIR = Path(
-    os.environ.get(
-        "WORK_DIR",
-        "/mnt/shared-storage-gpfs2/plm-gpfs/kyyang/runs/ncp-qwen-longctx-h256k",
-    )
-)
+WORK_DIR = Path(_required_env("WORK_DIR"))
 
 model_cfg = ConceptLMQwen35V2Config(
     compile_cfg=_launch_bool("NCP_MODEL_COMPILE", True),

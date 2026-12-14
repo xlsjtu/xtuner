@@ -20,7 +20,7 @@ _TAG = os.environ.get("CONCEPT_LAYER_DUMP_TAG", "xtuner_fix")
 _DIR = Path(
     os.environ.get(
         "CONCEPT_LAYER_DUMP_DIR",
-        f"/mnt/shared-storage-user/llmrazor-share/heqiushi/concept_olmo/layer_dump_dd5/{_TAG}",
+        f"/tmp/concept_olmo_layer_dump/{_TAG}",
     )
 )
 _ACCUM = int(os.environ.get("CONCEPT_LAYER_DUMP_ACCUM", "64"))

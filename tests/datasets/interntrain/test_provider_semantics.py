@@ -291,7 +291,7 @@ def test_actual_replay_against_original_rendering_and_saved_masks(tokenizer):
     import sys
 
     root = Path(
-        "/mnt/shared-storage-user/linzhouhan/kyyang/longctx_174b_20261105_be00f9a165570dce/longctx_ncp_replay43b_v1/raw"
+        "/data/longctx/longctx_ncp_replay43b_v1/raw"
     )
     rendering = root / "native_rendering"
     expected_sha = {
@@ -395,7 +395,7 @@ def test_v4_dispatch_identity_segments_and_shift_contract(tokenizer, profile):
     from xtuner.v1.datasets.interntrain.v4.v4_windowing import windows
 
     archived = Path(
-        "/mnt/shared-storage-user/linzhouhan/kyyang/longctx_174b_20261105_be00f9a165570dce/"
+        "/data/longctx/"
         "longctx_ncp_replay43b_v1/raw/native_rendering"
     )
     assert hashlib.sha256((archived / "tokenization.py").read_bytes()).hexdigest() == (
