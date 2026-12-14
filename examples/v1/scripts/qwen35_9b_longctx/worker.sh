@@ -10,8 +10,16 @@ export NCP_STAGES="${NCP_STAGES:-1,2}"
 export PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python}"
 # Optional: extra site-packages dir for a pinned fla-core/tilelang wheel set.
 export FLA_SITE="${FLA_SITE:-}"
-export INIT_CHECKPOINT="${INIT_CHECKPOINT:?set INIT_CHECKPOINT to the base HF checkpoint dir}"
-data_root="${DATA_ROOT:?set DATA_ROOT to the packed dataset root}"
+if [[ "${DRY_RUN:-0}" == 1 ]]; then
+  export INIT_CHECKPOINT="${INIT_CHECKPOINT:-/data/base-hf}"  # placeholder in dry-run mode
+else
+  export INIT_CHECKPOINT="${INIT_CHECKPOINT:?set INIT_CHECKPOINT to the base HF checkpoint dir}"
+fi
+if [[ "${DRY_RUN:-0}" == 1 ]]; then
+  data_root="${DATA_ROOT:-/data/packed}"  # placeholder in dry-run mode
+else
+  data_root="${DATA_ROOT:?set DATA_ROOT to the packed dataset root}"
+fi
 export STAGE1_DATA="${STAGE1_DATA:-$data_root/64k-s0-stage1-v1}"
 export STAGE2_DATA="${STAGE2_DATA:-$data_root/256k-s0-stage2-v1}"
 fail() { echo "worker: $*" >&2; exit 2; }
