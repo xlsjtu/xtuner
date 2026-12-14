@@ -1,0 +1,10 @@
+{
+  "schema": "ncp_compile_warmup_v1",
+  "data": "/data/ncp-warmup/stage1-64k/packed",
+  "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "rows": [0],
+  "repetitions": 2,
+  "sequence_length": 65536,
+  "sp_size": 8,
+  "scope": "TEMPLATE: replace 'data' and 'manifest_sha256' with your own independent warmup dataset (sha256 of its manifest.json). A sha256 mismatch only disables warmup with a warning."
+}
