@@ -6,7 +6,10 @@ import inspect
 import warnings
 
 import torch
-from fla.ops.cp import FLACPContext
+try:
+    from fla.ops.cp import FLACPContext
+except ImportError:
+    FLACPContext = None  # fla.ops.cp was removed in fla 0.5.2; XTuner does not use FLA context parallelism
 from fla.ops.gated_delta_rule.chunk import (
     chunk_gated_delta_rule_bwd as origin_chunk_gated_delta_rule_bwd,
 )
