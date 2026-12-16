@@ -159,7 +159,7 @@ else:
     import flash_attn_interface
     assert torch.__version__.startswith('2.9.1'), torch.__version__
     assert callable(flash_attn_interface.flash_attn_varlen_func)
-assert md.version('fla-core') == md.version('flash-linear-attention') == '0.5.1'
+assert md.version('fla-core') == md.version('flash-linear-attention') == '0.5.2'
 assert torch.cuda.device_count() == 8
 PY
 fi
