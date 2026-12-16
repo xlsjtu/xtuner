@@ -60,7 +60,7 @@ def load_optimizer_contract(path: str | Path | None = None) -> dict[str, Any]:
     }
     if counts != contract["counts"]:
         raise ValueError("Optimizer contract rules do not match the recorded parameter counts")
-    return {"parameters": rows, "counts": counts, "pretraining_reference": contract["pretraining_reference"]}
+    return {"parameters": rows, "counts": counts, "pretraining_reference": contract.get("pretraining_reference", "(not set)")}
 
 
 class MuonAuditHook:
